@@ -1,17 +1,17 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <!-- Сеть: tun2proxy сам подключается к прокси-серверу. -->
+    <!-- Network: tun2proxy connects to the proxy server by itself. -->
     <uses-permission android:name="android.permission.INTERNET" />
-    <!-- Foreground service: VPN должен жить, пока приложение не на экране. -->
+    <!-- Foreground service: the VPN must stay alive while the app is not on screen. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
-    <!-- Android 14+: у каждого foreground service есть тип; для VPN-приложений — systemExempted. -->
+    <!-- Android 14+: every foreground service has a type; for VPN apps it is systemExempted. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SYSTEM_EXEMPTED" />
-    <!-- Android 13+: без этого разрешения уведомление скрыто (сервис всё равно работает). -->
+    <!-- Android 13+: without this permission the notification is hidden (the service still works). -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-    <!-- Получить BOOT_COMPLETED после перезагрузки. -->
+    <!-- Receive BOOT_COMPLETED after reboot. -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
-    <!-- Следить за сменой сети (Wi-Fi <-> мобильная). -->
+    <!-- Watch for network changes (Wi-Fi <-> mobile). -->
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
     <application
@@ -20,9 +20,9 @@
         android:label="ADB Proxy VPN">
 
         <!--
-          VPN-сервис. permission=BIND_VPN_SERVICE означает: привязаться к сервису
-          может только система, ни одно приложение (и adb shell тоже).
-          intent-filter android.net.VpnService — так система понимает, что это VPN.
+           VPN service. permission=BIND_VPN_SERVICE means: only the system can bind
+           to the service, no app can (adb shell too).
+           The intent-filter android.net.VpnService tells the system that this is a VPN.
         -->
         <service
             android:name=".ProxyVpnService"
@@ -35,9 +35,9 @@
         </service>
 
         <!--
-          Прозрачная activity: только показывает системный диалог согласия на VPN.
-          VPN она не запускает (включение — только через пульт). exported=true, чтобы её можно было открыть через
-          `adb shell am start` (shell не может запускать неэкспортированные activity).
+           Transparent activity: it only shows the system VPN consent dialog.
+           It does not start the VPN (turning it on is only through the control provider). exported=true so it can be opened via
+           `adb shell am start` (shell cannot start non-exported activities).
         -->
         <activity
             android:name=".ConsentActivity"
@@ -46,9 +46,9 @@
             android:theme="@android:style/Theme.Translucent.NoTitleBar" />
 
         <!--
-          Пульт управления для adb: content://io.github.michael2396.adbproxyvpn.ctl.
-          exported=true — иначе adb shell не сможет вызвать call().
-          Защита — в коде: ControlProvider пускает только uid 2000 (shell) и 0 (root).
+           Control provider for adb: content://io.github.michael2396.adbproxyvpn.ctl.
+           exported=true - otherwise adb shell cannot call call().
+           Protection is in the code: ControlProvider lets in only uid 2000 (shell) and 0 (root).
         -->
         <provider
             android:name=".ControlProvider"
@@ -56,9 +56,9 @@
             android:exported="true" />
 
         <!--
-          Поднимает VPN после перезагрузки и после обновления APK.
-          exported=true нужен, чтобы получать системные broadcast'ы; подделать их нельзя:
-          BOOT_COMPLETED и MY_PACKAGE_REPLACED — защищённые, их отправляет только система.
+           Starts the VPN after reboot and after the APK is updated.
+           exported=true is needed to receive system broadcasts; they cannot be faked:
+           BOOT_COMPLETED and MY_PACKAGE_REPLACED are protected, only the system sends them.
         -->
         <receiver
             android:name=".BootReceiver"

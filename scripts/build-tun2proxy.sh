@@ -1,13 +1,13 @@
 #!/bin/zsh
-# Этап 1: собирает tun2proxy (Rust) в libtun2proxy.so для arm64-v8a
-# и кладёт его в app/src/main/jniLibs/arm64-v8a/ — оттуда Gradle упакует .so в APK.
+# Stage 1: builds tun2proxy (Rust) into libtun2proxy.so for arm64-v8a
+# and puts it into app/src/main/jniLibs/arm64-v8a/ - from there Gradle packs the .so into the APK.
 set -euo pipefail
 ROOT="${0:A:h:h}"
-[[ -f "$ROOT/env.sh" ]] || { print "нет env.sh: cp env.sh.example env.sh и впишите свои пути"; exit 1; }
+[[ -f "$ROOT/env.sh" ]] || { print "no env.sh: cp env.sh.example env.sh and fill in your paths"; exit 1; }
 source "$ROOT/env.sh"
 
-# Исходники tun2proxy в репозиторий не входят: при первом запуске скачиваем ровно тег v0.8.7
-# (с ним проверен JNI-интерфейс com.github.shadowsocks.bg.Tun2proxy).
+# The tun2proxy sources are not in the repository: on the first run we download exactly the tag v0.8.7
+# (the JNI interface com.github.shadowsocks.bg.Tun2proxy was checked with it).
 TUN2PROXY_TAG=v0.8.7
 if [[ ! -d "$ROOT/third_party/tun2proxy" ]]; then
   git clone --depth 1 --branch "$TUN2PROXY_TAG" https://github.com/tun2proxy/tun2proxy.git \
@@ -15,13 +15,13 @@ if [[ ! -d "$ROOT/third_party/tun2proxy" ]]; then
 fi
 cd "$ROOT/third_party/tun2proxy"
 have=$(git describe --tags 2>/dev/null || echo unknown)
-[[ "$have" == "$TUN2PROXY_TAG" ]] || { print "third_party/tun2proxy: $have, нужен $TUN2PROXY_TAG"; exit 1; }
-# -t arm64-v8a : единственный ABI (ТЗ)
-# -P 26        : API level = minSdk, чтобы .so не требовал функций новее Android 8
-# -o ...       : cargo-ndk сам создаст подпапку arm64-v8a/ и скопирует туда .so
-# --lib        : собираем только библиотеку, без CLI-бинарников
-# Без --locked: в репозитории tun2proxy нет Cargo.lock, поэтому версии его зависимостей
-#                cargo выбирает при сборке (закреплён только сам тег tun2proxy).
+[[ "$have" == "$TUN2PROXY_TAG" ]] || { print "third_party/tun2proxy: $have, need $TUN2PROXY_TAG"; exit 1; }
+# -t arm64-v8a : the only ABI (spec)
+# -P 26        : API level = minSdk, so the .so does not need functions newer than Android 8
+# -o ...       : cargo-ndk creates the arm64-v8a/ subfolder itself and copies the .so there
+# --lib        : build only the library, without CLI binaries
+# No --locked: the tun2proxy repository has no Cargo.lock, so cargo picks the versions
+#                of its dependencies at build time (only the tun2proxy tag itself is pinned).
 cargo ndk -t arm64-v8a -P 26 -o "$ROOT/app/src/main/jniLibs" build --release --lib
 
 ls -lh "$ROOT/app/src/main/jniLibs/arm64-v8a/"

@@ -2,9 +2,9 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <!--
-      Android 11+: приложение видит чужие провайдеры, только если объявило их в <queries>.
-      Без этого call() упал бы ещё в ContentResolver ("Unknown authority") и до проверки
-      uid в ControlProvider дело бы не дошло — тест проверял бы не то.
+      Android 11+: an app sees foreign providers only if it declares them in <queries>.
+      Without this, call() would fail already in ContentResolver ("Unknown authority") and the uid check
+      in ControlProvider would never be reached - the test would check the wrong thing.
     -->
     <queries>
         <provider android:authorities="io.github.michael2396.adbproxyvpn.ctl" />
@@ -13,9 +13,9 @@
     <application android:label="Proxy uid test" />
 
     <!--
-      Instrumentation вместо Activity: `adb shell am instrument -w` запускает её в процессе
-      ЭТОГО приложения (его uid) и синхронно печатает итоговый Bundle — без UI и logcat.
-      targetPackage = свой пакет: «подопытное» приложение нам не нужно, нужен только свой uid.
+      Instrumentation instead of Activity: `adb shell am instrument -w` runs it in the process
+      of THIS app (its uid) and prints the final Bundle synchronously - no UI and no logcat.
+      targetPackage = its own package: we do not need a "guinea pig" app, only our own uid.
     -->
     <instrumentation
         android:name=".ForeignCaller"

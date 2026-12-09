@@ -18,110 +18,130 @@ import android.os.Process
 import android.os.SystemClock
 import android.util.Log
 import com.github.shadowsocks.bg.Tun2proxy
+import java.net.Inet4Address
+import java.net.InetAddress
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 /**
- * VPN-сервис: создаёт tun-интерфейс (виртуальную сетевую карту), через который
- * Android отдаёт нам весь трафик телефона, и передаёт его дескриптор в tun2proxy.
- * tun2proxy читает IP-пакеты из tun и отправляет соединения в прокси.
+ * The VPN service: it creates the tun interface (a virtual network card) through which
+ * Android hands us all traffic of the phone, and passes its descriptor to tun2proxy.
+ * tun2proxy reads IP packets from the tun and sends the connections to the proxy.
  *
- * Потоки. Все переходы (старт, стоп, перезапуск, результаты проверки IP) выполняются ТОЛЬКО
- * в главном потоке. Команды из ControlProvider (binder-поток) пересылаются туда через main.post.
+ * Threads. All transitions (start, stop, restart, IP check results) run ONLY on the main
+ * thread. Commands from ControlProvider (a binder thread) are forwarded there with main.post.
  *
- * Kill switch. tun открыт всё время, пока VPN включён, — и между перезапусками движка тоже.
- * Пока движок лежит, пакеты из tun никто не читает: трафик телефона пропадает, но НЕ уходит
- * напрямую мимо прокси. tun закрывается в stopVpn(): по stop/remove/onRevoke и при ошибках,
- * после которых движок запустить нельзя (прокси не расшифровать, establish() упал).
- * Границы: если процесс убит (обновление APK, нехватка памяти, force-stop), tun закрывает
- * ядро и до перезапуска сервиса трафик идёт напрямую. Это не системный «Always-on VPN».
+ * Kill switch. The tun stays open the whole time the VPN is on, also between engine restarts.
+ * While the engine is down, nobody reads packets from the tun: the phone's traffic is lost,
+ * but it does NOT go out directly around the proxy. The tun is closed in stopVpn(): on
+ * stop/remove/onRevoke and on errors after which the engine cannot be started (the proxy
+ * cannot be decrypted, establish() failed).
+ * Limits: if the process is killed (APK update, low memory, force-stop), the kernel closes
+ * the tun, and traffic goes out directly until the service is started again. This is not the
+ * system-level "Always-on VPN".
  *
- * Выключение (stop/remove/onRevoke -> enabled=false) обязано вернуть телефону прямую сеть:
- * пока открыт хоть один fd tun, интерфейс жив и маршруты ведут в него. Если движок завис
- * и держит fd, процесс завершает себя (dieSoon) — ядро закроет все его fd, tun исчезнет.
- * Если движок завис, а VPN должен работать (enabled=true), процесс НЕ завершается: состояние
- * ERROR (HUNG_MSG), tun остаётся открытым, трафик заблокирован до команды stop.
+ * Turning off (stop/remove/onRevoke -> enabled=false) must give the phone its direct network
+ * back: as long as one tun fd is open, the interface lives and the routes lead into it. If
+ * the engine hangs and holds the fd, the process ends itself (dieSoon): the kernel closes all
+ * its fds and the tun disappears.
+ * If the engine hangs while the VPN must stay on (enabled=true), the process does NOT end:
+ * the state is ERROR (HUNG_MSG), the tun stays open, traffic is blocked until a stop command.
  */
 class ProxyVpnService : VpnService() {
 
     companion object {
         const val TAG = "AdbProxyVpn"
-        /** Перезапустить движок (после set — с новой прокси), даже если он уже работает. */
+        /** Restart the engine (after set: with the new proxy), even if it is already running. */
         const val ACTION_RESTART = "io.github.michael2396.adbproxyvpn.RESTART"
         private const val CHANNEL_ID = "vpn"
         private const val NOTIF_ID = 1
         private const val MTU = 1500
-        /** Через сколько после старта движка проверять IP. */
+        /** How long after an engine start the IP is checked. */
         private const val FIRST_CHECK_DELAY_MS = 1000L
-        /** Повтор проверки IP, пока прокси не отвечает. */
+        /** IP check repeat interval while the proxy does not answer. */
         private const val RECHECK_MS = 30_000L
-        /** Проверка IP после смены сети (даём сети «устояться»). */
+        /** IP check delay after a network change (lets the network settle). */
         private const val NET_CHANGE_CHECK_MS = 3000L
-        /** Сколько ждём выхода run() после stop(). */
+        /** How long we wait for run() to return after stop(). */
         const val STOP_TIMEOUT_MS = 5000L
-        /** Задержки перезапуска движка после падения: 1, 2, 5, 10, 10 с — максимум 5 попыток подряд. */
+        /** How long we wait for the system to resolve the proxy host name. */
+        private const val RESOLVE_TIMEOUT_MS = 8000L
+        /** Engine restart delays after a crash: 1, 2, 5, 10, 10 s; at most 5 attempts in a row. */
         private val BACKOFF_MS = longArrayOf(1000, 2000, 5000, 10_000, 10_000)
-        /** Движок, проживший столько, считается «поднявшимся»: следующее падение — снова попытка 1. */
+        /** An engine that lived this long counts as "up": its next crash is attempt 1 again. */
         private const val STABLE_ENGINE_MS = 30_000L
-        /** Пауза перед самоубийством процесса: ControlProvider успевает отправить ответ. */
+        /** Pause before the process ends itself: gives ControlProvider time to send its answer. */
         private const val KILL_DELAY_MS = 1500L
 
-        /** Ответ на start/set, пока процесс завершается после зависания движка. */
-        const val DYING_MSG = "процесс завершается после зависания движка: повторите команду через 3 с"
-        /** Движок завис при включённом VPN: tun остаётся открытым (kill switch), нужен stop. */
-        const val HUNG_MSG = "движок завис: выполните stop, затем start (до stop трафик заблокирован)"
+        /** The answer to start/set while the process is exiting after an engine hang. */
+        const val DYING_MSG = "the process is exiting after an engine hang: repeat the command in 3 s"
+        /** The engine hung while the VPN is on: the tun stays open (kill switch), a stop is needed. */
+        const val HUNG_MSG = "the engine hung: run stop, then start (traffic is blocked until stop)"
 
         /**
-         * Запланировано завершение процесса (см. dieSoon). Поле процесса, а не сервиса:
-         * сервис к этому моменту обычно уже уничтожен. ControlProvider по нему отказывает
-         * в start/set, чтобы не включить VPN в процессе, который вот-вот умрёт.
+         * The process is scheduled to end (see dieSoon). A field of the process, not of the
+         * service: by then the service is usually destroyed already. ControlProvider uses it
+         * to refuse start/set, so that the VPN is not turned on in a process about to die.
          */
         @Volatile var dying = false
             private set
 
-        /** Работающий экземпляр сервиса (тот же процесс) — для ControlProvider. */
+        /** The running service instance (same process), for ControlProvider. */
         @Volatile var instance: ProxyVpnService? = null
             private set
 
-        /** Кавычки для shlex (tun2proxy делит строку аргументов как POSIX-shell). */
+        /** Quoting for shlex (tun2proxy splits the argument string like a POSIX shell). */
         private fun shellQuote(s: String) = "'" + s.replace("'", "'\\''") + "'"
     }
 
     private val main = Handler(Looper.getMainLooper())
     private val ipExec = Executors.newSingleThreadExecutor()
 
-    // Поля ниже — только из главного потока.
+    // The fields below are used only from the main thread.
     private var tun: ParcelFileDescriptor? = null
     private var worker: Thread? = null
-    /** Движок, не вышедший после stop(): его fd трогать нельзя (см. stopVpn). */
+    /** An engine that did not return after stop(): its fd must not be touched (see stopVpn). */
     private var hung: Thread? = null
     /**
-     * fd tun отдан зависшему движку (detachFd) и остался открытым. В этом процессе его уже
-     * не закрыть безопасно, и новый движок не запустить -> процесс «испорчен» до своей гибели.
-     * Флаг не сбрасывается: даже если зависший поток позже выйдет, fd никто не закроет.
+     * The tun fd was given up to a hung engine (detachFd) and stayed open. In this process it
+     * can no longer be closed safely, and a new engine cannot be started -> the process is
+     * "spoiled" until it dies. The flag is never reset: even if the hung thread returns
+     * later, nobody will close the fd.
      */
     private var leakedTun = false
     private var engineStartedAt = 0L
     private var proxy: ProxyUrl? = null
     private var crashCount = 0
     private var restartPending = false
+    /**
+     * The proxy host name is being resolved (see resolveThenLaunch). resolveSeq is the number
+     * of the lookup: an answer or a timeout with an older number is ignored.
+     */
+    private var resolving = false
+    private var resolveSeq = 0
+    private var resolveTimeout: Runnable? = null
     private var lastStartId = 0
     private var netCallback: ConnectivityManager.NetworkCallback? = null
     private var netWatchSince = 0L
 
     /**
-     * Номер проверки IP. Увеличивается при каждом планировании/запуске проверки;
-     * результат применяется, только если его номер — последний. Так ответ старой проверки
-     * (до смены сети, до перезапуска) не перезапишет новое состояние.
+     * The number of the IP check. It grows each time a check is scheduled or started; a
+     * result is applied only if its number is the latest. So the answer of an old check
+     * (from before a network change or a restart) does not overwrite the new state.
      */
     private var checkSeq = 0
     @Volatile private var latestSeq = 0
-    /** Кто ждёт результата ближайшей проверки (команда ip). */
+    /** Who waits for the result of the next check (the ip command). */
     private val ipWaiters = mutableListOf<(Result<IpCheck.Result>?) -> Unit>()
 
     private val ipCheckRunnable = Runnable { startIpCheck() }
-    private val restartRunnable = Runnable { restartPending = false; startEngine() }
+    private val restartRunnable = Runnable {
+        restartPending = false
+        // Never a second attempt next to a running one: a second run() returns -1 at once and
+        // its callback would make us lose track of the engine that is really running.
+        if (!resolving && worker?.isAlive != true) startEngine()
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -130,35 +150,40 @@ class ProxyVpnService : VpnService() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         lastStartId = startId
-        // После startForegroundService() есть ~5 с на startForeground(), иначе краш.
+        // After startForegroundService() there are ~5 s to call startForeground(), or the app crashes.
         goForeground()
-        // intent == null — перезапуск системой после гибели процесса (START_STICKY).
-        // Поднимаемся, только если пользователь не выключал VPN командой stop.
+        // intent == null: the system restarted us after the process died (START_STICKY).
+        // Come up only if the operator did not turn the VPN off with stop.
         if (!ConfigStore.isEnabled(this)) {
             stopVpn()
             return START_NOT_STICKY
         }
-        // Новое «поколение»: ControlProvider ждёт результат именно этой попытки, а не старый.
+        // A new "generation": ControlProvider waits for the result of this attempt, not an old one.
         VpnState.beginAttempt()
-        // Процесс испорчен зависшим движком (в том числе: только что был stop/remove и уже
-        // запланировано завершение процесса). Запускать здесь новый движок нельзя.
+        // The process is spoiled by a hung engine (this includes: stop/remove has just run and
+        // the end of the process is already scheduled). A new engine must not be started here.
         if (leakedTun || hung?.isAlive == true || dying) {
-            stopVpn(State.ERROR, if (dying) DYING_MSG else HUNG_MSG)
+            if (dying) {
+                stopVpn(State.ERROR, Code.PROCESS_EXITING, DYING_MSG)
+            } else {
+                stopVpn(State.ERROR, Code.ENGINE_HUNG, HUNG_MSG)
+            }
             return START_NOT_STICKY
         }
         val restart = intent?.action == ACTION_RESTART
         if (restart || worker?.isAlive != true) {
-            crashCount = 0 // явная команда — счётчик падений с нуля
+            crashCount = 0 // an explicit command: the crash counter starts from zero
             cancelPending()
             if (!stopEngine()) {
-                // stopVpn отдаст tun зависшему движку (leakTun) и НЕ убьёт процесс: enabled=true,
-                // значит, блокировка трафика (kill switch) важнее. Выход — команда stop.
-                stopVpn(State.ERROR, HUNG_MSG)
+                // stopVpn gives the tun up to the hung engine (leakTun) and does NOT kill the
+                // process: enabled=true, so blocking traffic (kill switch) matters more.
+                // The way out is the stop command.
+                stopVpn(State.ERROR, Code.ENGINE_HUNG, HUNG_MSG)
                 return START_NOT_STICKY
             }
             startEngine()
         } else {
-            // Движок уже работает (start повторно) — просто перепроверим прокси.
+            // The engine is already running (a repeated start): just recheck the proxy.
             startIpCheck()
         }
         return START_STICKY
@@ -172,7 +197,7 @@ class ProxyVpnService : VpnService() {
         val n = Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_lock_lock)
             .setContentTitle("ADB Proxy VPN")
-            .setContentText("VPN активен")
+            .setContentText("VPN is active")
             .setOngoing(true)
             .build()
         if (Build.VERSION.SDK_INT >= 34) {
@@ -182,56 +207,57 @@ class ProxyVpnService : VpnService() {
         }
     }
 
-    /** Создаёт tun (если его ещё нет) и запускает движок. */
+    /**
+     * Creates the tun (if there is none yet) and starts the engine. If the proxy is given by
+     * name, the name is resolved first (resolveThenLaunch) and the engine gets an IP address.
+     */
     private fun startEngine() {
         if (leakedTun || hung?.isAlive == true) {
-            // Старый run() ещё жив (новый вернул бы -1, "already started") или держит старый tun.
-            stopVpn(State.ERROR, HUNG_MSG)
+            // The old run() is still alive (a new one would return -1, "already started") or holds the old tun.
+            stopVpn(State.ERROR, Code.ENGINE_HUNG, HUNG_MSG)
             return
         }
         VpnState.set(State.CONNECTING)
         val url = try {
             ConfigStore.loadProxy(this)
         } catch (e: Exception) {
-            stopVpn(State.ERROR, ConfigStore.CORRUPT_MSG)
+            stopVpn(State.ERROR, Code.PROXY_CORRUPT, ConfigStore.CORRUPT_MSG)
             return
         }
         if (url == null) {
-            stopVpn(State.ERROR, "прокси не задана: используйте команду set")
+            stopVpn(State.ERROR, Code.NO_PROXY, "no proxy is set: run set first")
             return
         }
-        // Повторная проверка: в tun2proxy ошибки разбора URL содержат всю строку (с паролем)
-        // и после первого запуска попадают в logcat. Невалидное в движок не отдаём.
+        // A second validation: URL parse errors in tun2proxy contain the whole string (with the
+        // password) and, after the first run, reach logcat. An invalid URL never goes to the engine.
         val p = try {
             ProxyUrl.parse(url)
         } catch (e: IllegalArgumentException) {
-            stopVpn(State.ERROR, "сохранённая прокси невалидна: ${e.message}")
+            stopVpn(State.ERROR, Code.INVALID_PROXY_URL, "the saved proxy URL is invalid: ${e.message}")
             return
         }
-        proxy = p
-
         val fd = tun ?: try {
             Builder()
                 .setSession("ADB Proxy VPN")
                 .setMtu(MTU)
-                // Адреса самого tun-интерфейса (частные, ни с чем не пересекаются).
+                // Addresses of the tun interface itself (private, they overlap with nothing).
                 .addAddress("10.111.222.1", 32)
                 .addAddress("fd00:6661::1", 128)
-                // Весь IPv4 и весь IPv6 — в туннель (IPv6 обязательно, иначе утечка мимо VPN).
+                // All IPv4 and all IPv6 go into the tunnel (IPv6 is a must, or it leaks around the VPN).
                 .addRoute("0.0.0.0", 0)
                 .addRoute("::", 0)
-                // Любой адрес: tun2proxy перехватывает все UDP-запросы на порт 53 (--dns virtual).
+                // Any address will do: tun2proxy intercepts every UDP request to port 53 (--dns virtual).
                 .addDnsServer("8.8.8.8")
-                // Своё приложение — мимо VPN: иначе tun2proxy заворачивал бы сам себя в петлю
-                // (в tun2proxy нет колбэка protect()).
+                // Our own app goes around the VPN: otherwise tun2proxy would loop into itself
+                // (tun2proxy has no protect() callback).
                 .addDisallowedApplication(packageName)
                 .establish()
         } catch (e: Exception) {
-            stopVpn(State.ERROR, "establish(): ${e.javaClass.simpleName}")
+            stopVpn(State.ERROR, Code.ESTABLISH_FAILED, "establish() failed: ${e.javaClass.simpleName}")
             return
         }
         if (fd == null) {
-            stopVpn(State.NO_CONSENT, "establish() вернул null: нет согласия на VPN")
+            stopVpn(State.NO_CONSENT, Code.NO_CONSENT, "establish() returned null: no VPN consent")
             return
         }
         if (tun == null) {
@@ -239,62 +265,131 @@ class ProxyVpnService : VpnService() {
             watchNetwork()
         }
 
-        Log.i(TAG, "Запуск tun2proxy, proxy=${p.masked}")
-        // Строку args НЕ логировать: в ней пароль.
-        // Первый токен — имя программы: clap его пропускает, как argv[0].
-        // --close-fd-on-drop false: tun закрываем сами (он переживает перезапуски движка).
+        if (p.hostIsLiteral) launchEngine(fd, p) else resolveThenLaunch(p)
+    }
+
+    /**
+     * Resolves the proxy host name here, not in the engine. tun2proxy resolves the name inside
+     * run() and cannot be stopped meanwhile: on a mobile network the lookup of a name that
+     * does not exist took 12 and 27 s on the test ZTE, and a stop or set in that window ended
+     * in "the engine hung". A lookup on our own thread can simply be abandoned.
+     * The address is resolved again at every engine start.
+     */
+    private fun resolveThenLaunch(p: ProxyUrl) {
+        cancelResolve()
+        val seq = ++resolveSeq
+        resolving = true
+        val t0 = SystemClock.elapsedRealtime()
+        Log.i(TAG, "resolving the proxy host, proxy=${p.masked}")
+        val timeout = Runnable {
+            if (seq == resolveSeq) onResolveFailed("no answer in ${RESOLVE_TIMEOUT_MS / 1000} s")
+        }
+        resolveTimeout = timeout
+        main.postDelayed(timeout, RESOLVE_TIMEOUT_MS)
+        Thread({
+            // Our app is excluded from the VPN, so the lookup goes over the real network.
+            val r = runCatching {
+                DebugHooks.beforeResolve() // debug: may make the lookup slow (test); release: empty
+                val all = InetAddress.getAllByName(p.host)
+                // IPv4 first: it works on every network the phone has (464XLAT on IPv6-only ones).
+                all.firstOrNull { it is Inet4Address } ?: all.first()
+            }
+            main.post {
+                if (seq != resolveSeq) return@post // cancelled, timed out, or a newer lookup runs
+                val fd = tun
+                r.onSuccess { addr ->
+                    cancelResolve()
+                    Log.i(TAG, "the proxy host resolved in ${SystemClock.elapsedRealtime() - t0} ms")
+                    // Every path that closes the tun cancels the lookup first, so fd is not null
+                    // here. If it ever is, the VPN was stopped: do not bring it back.
+                    if (fd != null) {
+                        launchEngine(fd, p.withAddress(addr))
+                    } else {
+                        Log.w(TAG, "a lookup answer after the tun was closed: ignored")
+                    }
+                }.onFailure { onResolveFailed(it.javaClass.simpleName) }
+            }
+        }, "resolve-proxy").apply { isDaemon = true }.start()
+    }
+
+    private fun cancelResolve() {
+        resolveTimeout?.let { main.removeCallbacks(it) }
+        resolveTimeout = null
+        resolveSeq++
+        resolving = false
+    }
+
+    /** No address for the proxy host: a failed attempt, like an engine crash at start. */
+    private fun onResolveFailed(why: String) {
+        cancelResolve()
+        Log.i(TAG, "the proxy host did not resolve ($why)")
+        onAttemptFailed("the proxy host did not resolve ($why)")
+    }
+
+    /** Starts the engine. p.host is an IP address here. */
+    private fun launchEngine(fd: ParcelFileDescriptor, p: ProxyUrl) {
+        proxy = p // the IP check goes to the same address as the engine
+        Log.i(TAG, "starting tun2proxy, proxy=${p.masked}")
+        // Do NOT log the args string: it holds the password.
+        // The first token is a program name: clap skips it, like argv[0].
+        // --close-fd-on-drop false: we close the tun ourselves (it outlives engine restarts).
         val args = "tun2proxy --tun-fd ${fd.fd} --close-fd-on-drop false " +
             "--proxy ${shellQuote(p.raw)} --dns virtual --verbosity info"
 
-        // run() блокирует поток до остановки, поэтому — отдельный поток.
+        // run() blocks its thread until it is stopped, so it gets its own thread.
         lateinit var w: Thread
         w = Thread({
             val rc = Tun2proxy.run(args, MTU.toChar())
-            DebugHooks.afterEngineRun() // debug: может «зависнуть» (тест); release: пусто
-            Log.i(TAG, "tun2proxy завершился, код $rc")
-            // worker === w: колбэк старого потока не должен трогать новый движок.
+            DebugHooks.afterEngineRun() // debug: may "hang" (test); release: empty
+            Log.i(TAG, "tun2proxy exited, code $rc")
+            // worker === w: the callback of an old thread must not touch a new engine.
             main.post { if (worker === w) onEngineDied(rc) }
         }, "tun2proxy")
         worker = w
         engineStartedAt = SystemClock.elapsedRealtime()
         w.start()
 
-        // CONNECTED выставит только успешная проверка IP через прокси.
+        // Only a successful IP check through the proxy sets CONNECTED.
         scheduleIpCheck(FIRST_CHECK_DELAY_MS)
     }
 
     /**
-     * run() вышел сам. Это падение, даже если rc == 0 (ошибка разбора аргументов
-     * теряется до запуска логгера, а run() возвращает 0 — см. README, Device notes).
-     * Перезапуск с backoff 1, 2, 5, 10, 10 с; после 5 попыток подряд — ждём смены сети или start.
-     * tun при этом остаётся открытым (kill switch).
+     * run() returned by itself. This is a crash even if rc == 0 (an argument parse error is
+     * lost before the logger starts, and run() returns 0; see README, Device notes).
+     * Restart with backoff 1, 2, 5, 10, 10 s; after 5 attempts in a row wait for a network
+     * change or a start command. The tun stays open meanwhile (kill switch).
      */
     private fun onEngineDied(rc: Int) {
         worker = null
         cancelIpCheck()
-        // Счётчик сбрасывает только «прожил долго»: успешная проверка IP идёт мимо движка
-        // (прямой сокет к прокси) и не доказывает, что движок жив.
+        // Only "lived long enough" resets the counter: a successful IP check goes around the
+        // engine (a direct socket to the proxy) and does not prove that the engine is alive.
         if (SystemClock.elapsedRealtime() - engineStartedAt >= STABLE_ENGINE_MS) crashCount = 0
+        onAttemptFailed("the engine exited (code $rc)")
+    }
+
+    /** An attempt failed (the engine exited, or the proxy host did not resolve): backoff. */
+    private fun onAttemptFailed(reason: String) {
         if (crashCount < BACKOFF_MS.size) {
             val delay = BACKOFF_MS[crashCount]
             crashCount++
             VpnState.set(
-                State.CONNECTING,
-                "движок завершился (код $rc), перезапуск через ${delay / 1000} с, попытка $crashCount/${BACKOFF_MS.size}",
+                State.CONNECTING, Code.ENGINE_RESTARTING,
+                "$reason, restart in ${delay / 1000} s, attempt $crashCount/${BACKOFF_MS.size}",
             )
             restartPending = true
             main.postDelayed(restartRunnable, delay)
         } else {
             VpnState.set(
-                State.ERROR,
-                "движок падал ${BACKOFF_MS.size} раз подряд (код $rc); ждём смены сети или команду start",
+                State.ERROR, Code.ENGINE_CRASHED,
+                "${BACKOFF_MS.size} restart attempts in a row failed (last: $reason): waiting for a network change or a start command",
             )
         }
     }
 
-    // ---------- Проверка IP ----------
+    // ---------- IP check ----------
 
-    /** Запланировать проверку. Номер растёт сразу: уже идущие проверки станут устаревшими. */
+    /** Schedule a check. The number grows at once: checks already running become stale. */
     private fun scheduleIpCheck(delayMs: Long) {
         main.removeCallbacks(ipCheckRunnable)
         latestSeq = ++checkSeq
@@ -307,7 +402,7 @@ class ProxyVpnService : VpnService() {
         flushWaiters(null)
     }
 
-    /** Проверка IP в фоне (сетевой запрос нельзя делать в главном потоке). */
+    /** IP check in the background (a network request is not allowed on the main thread). */
     private fun startIpCheck() {
         main.removeCallbacks(ipCheckRunnable)
         val w = worker
@@ -319,20 +414,20 @@ class ProxyVpnService : VpnService() {
         val seq = ++checkSeq
         latestSeq = seq
         ipExec.execute {
-            if (seq != latestSeq) return@execute // пока ждала в очереди, появилась новее
+            if (seq != latestSeq) return@execute // a newer check appeared while this one waited in the queue
             val r = runCatching { IpCheck.check(p) }
             main.post { if (worker === w && seq == checkSeq) applyIp(r) }
         }
     }
 
-    /** Результат (последней) проверки IP -> состояние. Только главный поток. */
+    /** The result of the (latest) IP check -> the state. Main thread only. */
     private fun applyIp(r: Result<IpCheck.Result>) {
         r.onSuccess {
             VpnState.setIp(it.ip, it.ms)
             VpnState.set(State.CONNECTED)
         }.onFailure {
-            VpnState.set(State.ERROR, IpCheck.describe(it))
-            scheduleIpCheck(RECHECK_MS) // повторяем, пока прокси не заработает
+            VpnState.set(State.ERROR, IpCheck.code(it), IpCheck.describe(it))
+            scheduleIpCheck(RECHECK_MS) // repeat until the proxy works
         }
         flushWaiters(r)
     }
@@ -344,8 +439,8 @@ class ProxyVpnService : VpnService() {
     }
 
     /**
-     * Команда ip при работающем VPN: запускаем проверку самого сервиса и ждём её результат.
-     * null — движок не работает (вызывающий проверит IP сам) или таймаут.
+     * The ip command while the VPN is running: start the service's own check and wait for its
+     * result. null means the engine is not running (the caller checks the IP itself) or a timeout.
      */
     fun checkIpFromControl(timeoutMs: Long): Result<IpCheck.Result>? {
         val done = CountDownLatch(1)
@@ -358,17 +453,17 @@ class ProxyVpnService : VpnService() {
         return res
     }
 
-    // ---------- Смена сети ----------
+    // ---------- Network changes ----------
 
     /**
-     * Следим за физическими сетями (Wi-Fi, мобильная): любая сеть с интернетом, кроме VPN.
-     * При смене сети tun и движок не трогаем: новые соединения к прокси сами пойдут
-     * через новую сеть (наше приложение исключено из VPN). Только перепроверяем IP,
-     * а если движок исчерпал попытки — запускаем его снова.
+     * Watch the physical networks (Wi-Fi, mobile): any network with internet, except a VPN.
+     * On a network change the tun and the engine are left alone: new connections to the proxy
+     * use the new network by themselves (our app is excluded from the VPN). We only recheck
+     * the IP, and if the engine has used up its attempts, we start it again.
      *
-     * Почему не registerDefaultNetworkCallback: на тестовом ZTE (Android 15) для приложения,
-     * исключённого из VPN, он прислал события только при регистрации, а смены Wi-Fi/LTE
-     * и режима полёта не сообщал. LISTEN-запрос NOT_VPN присылает события по каждой сети.
+     * Why not registerDefaultNetworkCallback: on the test ZTE (Android 15), for an app excluded
+     * from the VPN, it sent events only at registration and reported neither Wi-Fi/LTE switches
+     * nor airplane mode. A LISTEN request with NOT_VPN sends events for every network.
      */
     private fun watchNetwork() {
         val cm = getSystemService(ConnectivityManager::class.java)
@@ -378,66 +473,72 @@ class ProxyVpnService : VpnService() {
             .build()
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                main.post { onNetworkEvent("сеть появилась") }
+                main.post { onNetworkEvent("network available") }
             }
             override fun onLost(network: Network) {
-                main.post { onNetworkEvent("сеть пропала") }
+                main.post { onNetworkEvent("network lost") }
             }
         }
-        // Сразу после регистрации приходят onAvailable по уже существующим сетям — это не смена.
+        // Right after registration onAvailable arrives for networks that already exist: not a change.
         netWatchSince = SystemClock.elapsedRealtime()
         cm.registerNetworkCallback(request, cb)
         netCallback = cb
     }
 
     private fun onNetworkEvent(what: String) {
-        if (netCallback == null) return // VPN уже остановлен
+        if (netCallback == null) return // the VPN is already stopped
         if (SystemClock.elapsedRealtime() - netWatchSince < 2000) return
-        Log.i(TAG, "$what — перепроверим прокси")
+        Log.i(TAG, "$what: rechecking the proxy")
         when {
-            // Несколько событий подряд (Wi-Fi пропал, LTE появился) склеиваются в одну проверку;
-            // идущая сейчас проверка (по старой сети) становится устаревшей.
+            // Several events in a row (Wi-Fi lost, LTE available) are merged into one check;
+            // a check running now (over the old network) becomes stale.
             worker?.isAlive == true -> scheduleIpCheck(NET_CHANGE_CHECK_MS)
-            !restartPending && tun != null -> { // попытки исчерпаны — новая сеть, новый шанс
+            resolving -> Unit // an attempt is in progress; if it fails, backoff retries it
+            // The engine thread has ended but its onEngineDied is still in the queue: that
+            // call starts the backoff. Starting an attempt here would run next to it.
+            worker != null -> Unit
+            !restartPending && tun != null -> { // attempts are used up: a new network is a new chance
                 crashCount = 0
                 startEngine()
             }
         }
     }
 
-    // ---------- Остановка ----------
+    // ---------- Stopping ----------
 
     private fun cancelPending() {
         cancelIpCheck()
         main.removeCallbacks(restartRunnable)
         restartPending = false
+        cancelResolve()
     }
 
     /**
-     * Останавливает движок и ждёт выхода run(). tun НЕ закрывает.
-     * false — движок не вышел за STOP_TIMEOUT_MS: он запоминается в hung,
-     * новый запускать нельзя (run() вернёт -1), а его fd нельзя закрывать (см. leakTun).
+     * Stops the engine and waits for run() to return. Does NOT close the tun.
+     * false means the engine did not return within STOP_TIMEOUT_MS: it is remembered in hung,
+     * a new one must not be started (run() would return -1), and its fd must not be closed
+     * (see leakTun).
      */
     private fun stopEngine(): Boolean {
         val w = worker ?: return hung?.isAlive != true
-        worker = null // с этого момента колбэки этого потока игнорируются
+        worker = null // from now on the callbacks of this thread are ignored
         val deadline = SystemClock.elapsedRealtime() + STOP_TIMEOUT_MS
         while (w.isAlive && SystemClock.elapsedRealtime() < deadline) {
-            // Повторяем stop(): если run() только стартовал, первый stop() мог прийти
-            // раньше, чем движок зарегистрировался, и потеряться.
+            // Repeat stop(): if run() has only just started, the first stop() may arrive
+            // before the engine has registered itself, and get lost.
             Tun2proxy.stop()
             w.join(200)
         }
         if (w.isAlive) {
-            Log.e(TAG, "tun2proxy не остановился за $STOP_TIMEOUT_MS мс")
+            Log.e(TAG, "tun2proxy did not stop within $STOP_TIMEOUT_MS ms")
             hung = w
             return false
         }
         return true
     }
 
-    /** Полная остановка: движок + tun + состояние + сервис. Только главный поток. */
-    private fun stopVpn(finalState: State = State.STOPPED, error: String? = null) {
+    /** A full stop: engine + tun + state + service. Main thread only. */
+    private fun stopVpn(finalState: State = State.STOPPED, code: Code? = null, error: String? = null) {
         cancelPending()
         netCallback?.let {
             getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(it)
@@ -449,24 +550,26 @@ class ProxyVpnService : VpnService() {
             leakTun()
         }
         tun = null
-        VpnState.set(finalState, error)
+        VpnState.set(finalState, code, error)
         stopForeground(STOP_FOREGROUND_REMOVE)
-        // stopSelf(id) не остановит сервис, если после этого id уже пришла новая команда
-        // старта (например, set сразу после stop) — иначе она бы потерялась.
+        // stopSelf(id) does not stop the service if a newer start command has already arrived
+        // after this id (for example set right after stop); otherwise that command would be lost.
         stopSelf(lastStartId)
-        // VPN выключают (stop/remove/onRevoke), а tun держит зависший движок: без завершения
-        // процесса телефон остался бы без сети. При enabled=true не убиваем: tun без читателя —
-        // это и есть kill switch; оператор увидит HUNG_MSG и выполнит stop.
-        // leakedTun не сбрасывается, поэтому stop сработает, даже если зависший поток уже вышел.
-        if (leakedTun && !ConfigStore.isEnabled(this)) dieSoon("движок завис с открытым tun")
+        // The VPN is being turned off (stop/remove/onRevoke), but a hung engine holds the tun:
+        // without ending the process the phone would stay without network. With enabled=true we
+        // do not kill: a tun without a reader is exactly the kill switch; the operator sees
+        // HUNG_MSG and runs stop. leakedTun is never reset, so stop works even if the hung
+        // thread has already returned.
+        if (leakedTun && !ConfigStore.isEnabled(this)) dieSoon("the engine hung with the tun open")
     }
 
     /**
-     * Движок не вышел после stop() и всё ещё читает/пишет fd tun. close() отдал бы номер fd
-     * следующему открытому файлу/tun, а просто бросить ParcelFileDescriptor нельзя — его
-     * закроет сборщик мусора. detachFd(): объект отпускает fd, fd остаётся открытым у движка.
-     * Пока он открыт, tun жив и трафик телефона уходит в никуда; закрыть fd, который держит
-     * нативный поток, можно только завершением процесса (см. dieSoon).
+     * The engine did not return after stop() and still reads and writes the tun fd. close()
+     * would hand the fd number to the next opened file or tun, and simply dropping the
+     * ParcelFileDescriptor is not an option: the garbage collector would close it. detachFd():
+     * the object lets go of the fd, and the fd stays open in the engine. While it is open,
+     * the tun lives and the phone's traffic goes nowhere; an fd held by a native thread can be
+     * closed only by ending the process (see dieSoon).
      */
     private fun leakTun() {
         if (tun != null) leakedTun = true
@@ -475,20 +578,21 @@ class ProxyVpnService : VpnService() {
     }
 
     /**
-     * Завершить процесс через KILL_DELAY_MS: ядро закроет все fd, tun исчезнет. Один раз.
-     * Система сервис после этого не перезапускает: к этому моменту он остановлен (stopSelf),
-     * а на тестовом ZTE после killProcess не перезапускался и запущенный START_STICKY-сервис.
+     * End the process after KILL_DELAY_MS: the kernel closes every fd and the tun disappears.
+     * Runs once. The system does not restart the service afterwards: by then it is stopped
+     * (stopSelf), and on the test ZTE even a running START_STICKY service was not restarted
+     * after killProcess.
      */
     private fun dieSoon(why: String) {
         if (dying) return
         dying = true
-        Log.e(TAG, "$why: завершаем процесс, чтобы закрыть tun")
+        Log.e(TAG, "$why: ending the process to close the tun")
         main.postDelayed({ Process.killProcess(Process.myPid()) }, KILL_DELAY_MS)
     }
 
     /**
-     * Остановка по команде stop из ControlProvider (binder-поток):
-     * пересылаем в главный поток и ждём, чтобы ответить уже итоговым состоянием.
+     * A stop requested by ControlProvider (a binder thread): forward it to the main thread
+     * and wait, so that the answer already carries the final state.
      */
     fun stopFromControl() {
         val done = CountDownLatch(1)
@@ -499,14 +603,15 @@ class ProxyVpnService : VpnService() {
     }
 
     /**
-     * Система отозвала VPN: пользователь выключил его в настройках или другое
-     * VPN-приложение заняло место. enabled = false — после перезагрузки не воскрешаем VPN
-     * вопреки решению пользователя/системы и не воюем с другим VPN. Вернуть — командой start.
+     * The system revoked the VPN: the user turned it off in Settings, or another VPN app took
+     * its place. enabled = false: after a reboot we do not bring the VPN back against the
+     * decision of the user or the system, and we do not fight another VPN. Use start to turn
+     * it on again.
      */
     override fun onRevoke() {
-        Log.w(TAG, "VPN отозван системой")
+        Log.w(TAG, "the VPN was revoked by the system")
         ConfigStore.setEnabled(this, false)
-        stopVpn(State.REVOKED, "VPN отозван системой (настройки или другое VPN-приложение)")
+        stopVpn(State.REVOKED, Code.VPN_REVOKED, "the VPN was revoked by the system (Settings or another VPN app)")
     }
 
     override fun onDestroy() {

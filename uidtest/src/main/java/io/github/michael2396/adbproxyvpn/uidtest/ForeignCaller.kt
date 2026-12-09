@@ -8,19 +8,19 @@ import android.os.Bundle
 import android.os.Process
 
 /**
- * Вызывает все входы ControlProvider из обычного приложения (свой uid, не shell/root)
- * и записывает, чем закончился каждый вызов:
- *   "SecurityException: ..."  — отказ (ожидаем для всех входов, кроме getType)
- *   "OK: ..."                 — провайдер ответил (для call/query/... это уязвимость)
- *   "<Другое>: ..."           — другая ошибка (тоже FAIL: до проверки uid не дошли)
+ * Calls all ControlProvider entry points from a normal app (its own uid, not shell/root)
+ * and records how each call ended:
+ *   "SecurityException: ..."  - refused (expected for all entry points except getType)
+ *   "OK: ..."                 - the provider answered (for call/query/... this is a vulnerability)
+ *   "<Other>: ..."            - another error (also FAIL: the uid check was not reached)
  *
- * Результат печатает `am instrument -w` строками INSTRUMENTATION_RESULT: key=value.
+ * `am instrument -w` prints the result as INSTRUMENTATION_RESULT: key=value lines.
  */
 class ForeignCaller : Instrumentation() {
 
     override fun onCreate(arguments: Bundle?) {
         super.onCreate(arguments)
-        start() // -> onStart() в отдельном потоке инструментации
+        start() // -> onStart() in a separate instrumentation thread
     }
 
     override fun onStart() {
@@ -29,12 +29,12 @@ class ForeignCaller : Instrumentation() {
         val cr = context.contentResolver
         out.putInt("uid", Process.myUid())
 
-        // Все команды пульта, включая тестовую debug-hang. Для set — заведомо безобидная строка:
-        // если защита сломана, она хотя бы не уведёт трафик на реальный адрес.
+        // All control provider commands, including the test command debug-hang. For set - a clearly harmless string:
+        // if the protection is broken, it at least will not send traffic to a real address.
         for (m in listOf("status", "set", "start", "stop", "remove", "ip",
                          "rotate-url", "rotate-mode", "rotate", "debug-hang", "no-such-method")) {
             val arg = when (m) {
-                "set" -> "socks5://x:y@192.0.2.1:1080"   // 192.0.2.0/24 — адреса для документации
+                "set" -> "socks5://x:y@192.0.2.1:1080"   // 192.0.2.0/24 - addresses for documentation
                 "rotate-url" -> "http://192.0.2.1/rotate"
                 "rotate-mode" -> "proxy"
                 else -> null
@@ -46,7 +46,7 @@ class ForeignCaller : Instrumentation() {
         out.putString("update", attempt { cr.update(uri, ContentValues(), null, null) })
         out.putString("delete", attempt { cr.delete(uri, null, null) })
         out.putString("openFile", attempt { cr.openFileDescriptor(uri, "r").use { "fd=$it" } })
-        // getType не защищён намеренно: его вызывает система при разборе Intent; он всегда null.
+        // getType is not protected on purpose: the system calls it when it resolves an Intent; it is always null.
         out.putString("getType", attempt { cr.getType(uri) })
 
         finish(Activity.RESULT_OK, out)

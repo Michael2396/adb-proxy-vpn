@@ -19,15 +19,15 @@ import java.net.URL
 import java.time.Instant
 
 /**
- * Пульт управления через ADB:
+ * The control provider, driven over ADB:
  *   adb shell content call --uri content://io.github.michael2396.adbproxyvpn.ctl --method status
  *   adb shell content call --uri content://io.github.michael2396.adbproxyvpn.ctl --method set --arg 'socks5://u:p@h:1080'
  *
- * Почему ContentProvider: `content call` из adb shell синхронно вызывает метод call()
- * и печатает возвращённый Bundle — получаем «команда → ответ» без UI и без сокетов.
+ * Why a ContentProvider: `content call` from adb shell calls call() synchronously and prints
+ * the returned Bundle. That gives "command -> answer" with no UI and no sockets.
  *
- * Провайдер exported (иначе adb до него не достучится), поэтому КАЖДЫЙ входной метод
- * начинается с enforceCaller(): пускаем только uid 2000 (shell) и 0 (root).
+ * The provider is exported (otherwise adb could not reach it), so EVERY entry point starts
+ * with enforceCaller(): only uid 2000 (shell) and 0 (root) are let in.
  */
 class ControlProvider : ContentProvider() {
 
@@ -35,7 +35,7 @@ class ControlProvider : ContentProvider() {
         const val TAG = ProxyVpnService.TAG
         const val SHELL_UID = 2000 // adb shell
         const val ROOT_UID = 0     // adb root / su
-        /** Перезапуск (до 5 с) + старт + проверка IP (2 сервиса × 8 с) с запасом. */
+        /** A restart (up to 5 s) + start + IP check (2 services x 8 s), with a margin. */
         const val START_TIMEOUT_MS = ProxyVpnService.STOP_TIMEOUT_MS + 25_000L
         const val ROTATE_HTTP_TIMEOUT_MS = 15_000
         const val ROTATE_WAIT_MS = 60_000L
@@ -46,10 +46,10 @@ class ControlProvider : ContentProvider() {
 
     private fun enforceCaller() {
         val uid = Binder.getCallingUid()
-        // uid = userId * 100000 + appId; сравниваем appId, чтобы shell работал и во втором профиле.
+        // uid = userId * 100000 + appId; compare the appId, so that shell works in a second profile too.
         val appId = uid % 100000
         if (appId != SHELL_UID && appId != ROOT_UID) {
-            throw SecurityException("uid $uid не допускается: только shell (2000) или root (0)")
+            throw SecurityException("uid $uid is not allowed: only shell (2000) or root (0)")
         }
     }
 
@@ -67,65 +67,67 @@ class ControlProvider : ContentProvider() {
                 "rotate-url" -> rotateUrl(ctx, arg)
                 "rotate-mode" -> rotateMode(ctx, arg)
                 "rotate" -> rotate(ctx)
-                // Тестовые команды есть только в debug-сборке (см. app/src/debug/.../DebugHooks.kt).
+                // Test commands exist only in the debug build (see app/src/debug/.../DebugHooks.kt).
                 else -> DebugHooks.command(method)
-                    ?: reply(ctx, ok = false, error = "неизвестная команда: $method")
+                    ?: reply(ctx, ok = false, code = Code.UNKNOWN_COMMAND, error = "unknown command: $method")
             }
         } catch (e: Exception) {
-            // Наружу — только тип исключения: будущее исключение с текстом входной строки
-            // не должно вынести пароль/токен в ответ. Подробности — в лог.
-            Log.e(TAG, "call($method) упал: ${e.javaClass.name}")
-            reply(ctx, ok = false, error = "внутренняя ошибка: ${e.javaClass.simpleName}")
+            // Only the exception type goes out: a future exception that carries the input string
+            // must not bring the password or token into the answer. Details go to the log.
+            Log.e(TAG, "call($method) failed: ${e.javaClass.name}")
+            reply(ctx, ok = false, code = Code.INTERNAL_ERROR, error = "internal error: ${e.javaClass.simpleName}")
         }
         return Bundle().apply { putString("json", json) }
     }
 
     // ---------- set / start / stop / remove ----------
 
-    /** set: проверить → сохранить зашифрованно → включить/перезапустить туннель. */
+    /** set: validate -> save encrypted -> turn the tunnel on or restart it. */
     private fun set(ctx: Context, arg: String?): String {
         val proxy = try {
             ProxyUrl.parse(arg ?: "")
         } catch (e: IllegalArgumentException) {
-            // Ничего не меняем: ни сохранённую прокси, ни работающий туннель.
-            return reply(ctx, ok = false, error = "невалидная строка прокси: ${e.message}")
+            // Nothing changes: neither the saved proxy nor a running tunnel.
+            return reply(ctx, ok = false, code = Code.INVALID_PROXY_URL, error = "invalid proxy URL: ${e.message}")
         }
-        // Процесс завершается после зависания движка (до 1,5 с): ничего не меняем, пусть повторят.
-        if (ProxyVpnService.dying) return reply(ctx, ok = false, error = ProxyVpnService.DYING_MSG)
+        // The process is exiting after an engine hang (up to 1.5 s): change nothing, let them retry.
+        if (ProxyVpnService.dying) return dyingReply(ctx)
         ConfigStore.saveProxy(ctx, proxy.raw)
-        Log.i(TAG, "set: сохранена прокси ${proxy.masked}")
+        Log.i(TAG, "set: saved proxy ${proxy.masked}")
         return start(ctx, restart = true)
     }
 
     private fun start(ctx: Context, restart: Boolean): String {
-        // enabled=true в умирающем процессе дал бы «VPN включён», которого нет.
-        if (ProxyVpnService.dying) return reply(ctx, ok = false, error = ProxyVpnService.DYING_MSG)
+        // enabled=true in a dying process would report a VPN that is "on" but does not exist.
+        if (ProxyVpnService.dying) return dyingReply(ctx)
         if (!ConfigStore.hasProxy(ctx)) {
-            return reply(ctx, ok = false, error = "прокси не задана: сначала команда set")
+            return reply(ctx, ok = false, code = Code.NO_PROXY, error = "no proxy is set: run set first")
         }
-        // Проверяем, что сохранённое расшифровывается, ДО запуска сервиса: Keystore мог
-        // потерять ключ (сброс, перенос данных) или файл испорчен. Отвечаем ошибкой, не падаем.
+        // Check that the saved value can be decrypted BEFORE starting the service: the Keystore
+        // may have lost the key (reset, data transfer), or the file is damaged. Answer with an
+        // error, do not crash.
         if (loadProxyOrNull(ctx) == null) {
-            VpnState.set(State.ERROR, ConfigStore.CORRUPT_MSG)
-            return reply(ctx, ok = false, error = ConfigStore.CORRUPT_MSG)
+            VpnState.set(State.ERROR, Code.PROXY_CORRUPT, ConfigStore.CORRUPT_MSG)
+            return reply(ctx, ok = false, code = Code.PROXY_CORRUPT, error = ConfigStore.CORRUPT_MSG)
         }
-        // «Пользователь хочет, чтобы VPN был включён» — по этому флагу BootReceiver
-        // поднимет VPN после перезагрузки. Ставим ДО проверки согласия намеренно: желание
-        // оператора сохраняется, и как только согласие появится (appops), start/boot поднимут VPN.
+        // "The operator wants the VPN on": BootReceiver uses this flag to bring the VPN back after
+        // a reboot. It is set BEFORE the consent check on purpose: the operator's wish is kept, and
+        // as soon as consent appears (appops), start or boot will bring the VPN up.
         ConfigStore.setEnabled(ctx, true)
 
-        // prepare() != null -> согласия на VPN нет, нужен диалог (или appops).
+        // prepare() != null -> there is no VPN consent, a dialog (or appops) is needed.
         if (VpnService.prepare(ctx) != null) {
-            VpnState.set(State.NO_CONSENT, "нет согласия на VPN")
+            VpnState.set(State.NO_CONSENT, Code.NO_CONSENT, "no VPN consent")
             return reply(
-                ctx, ok = false,
-                error = "нет согласия на VPN: adb shell appops set io.github.michael2396.adbproxyvpn ACTIVATE_VPN allow " +
-                    "или adb shell am start -n io.github.michael2396.adbproxyvpn/.ConsentActivity",
+                ctx, ok = false, code = Code.NO_CONSENT,
+                error = "no VPN consent: run adb shell appops set io.github.michael2396.adbproxyvpn ACTIVATE_VPN allow " +
+                    "or adb shell am start -n io.github.michael2396.adbproxyvpn/.ConsentActivity",
             )
         }
 
-        // Номер текущей попытки: ждём результат СЛЕДУЮЩЕЙ (её начнёт onStartCommand),
-        // а не вердикт старого движка, который может прийти, пока команда в пути.
+        // The number of the current attempt: we wait for the result of the NEXT one (onStartCommand
+        // begins it), not for the verdict of the old engine, which may arrive while the command is
+        // on its way.
         val gen0 = VpnState.current.gen
         VpnState.set(State.CONNECTING)
         val intent = Intent(ctx, ProxyVpnService::class.java)
@@ -133,24 +135,34 @@ class ControlProvider : ContentProvider() {
         try {
             ctx.startForegroundService(intent)
         } catch (e: IllegalStateException) {
-            // Android 12+: ForegroundServiceStartNotAllowedException (наследник IllegalStateException).
-            VpnState.set(State.ERROR, "запуск сервиса из фона запрещён")
+            // Android 12+: ForegroundServiceStartNotAllowedException (a subclass of IllegalStateException).
+            VpnState.set(State.ERROR, Code.FGS_START_DENIED, "starting the service from the background was denied")
             return reply(
-                ctx, ok = false,
-                error = "${e.javaClass.simpleName}: запуск из фона запрещён; " +
-                    "запасной путь: adb shell am start -n io.github.michael2396.adbproxyvpn/.ConsentActivity",
+                ctx, ok = false, code = Code.FGS_START_DENIED,
+                error = "${e.javaClass.simpleName}: start from the background was denied; " +
+                    "fallback: adb shell am start -n io.github.michael2396.adbproxyvpn/.ConsentActivity",
             )
         }
 
-        // Ждём результата своей попытки: CONNECTED (IP через прокси получен) / ERROR / ...
-        // Состояния STOPPED/NO_CONSENT/ERROR без новой попытки — тоже ответ (сервис сразу отказал).
+        // Wait for the result of our own attempt: CONNECTED (the IP came through the proxy) / ERROR / ...
+        // STOPPED/NO_CONSENT/ERROR without a new attempt is an answer too (the service refused at once).
         val deadline = SystemClock.elapsedRealtime() + START_TIMEOUT_MS
         while (SystemClock.elapsedRealtime() < deadline) {
             val cur = VpnState.current
             if (cur.gen > gen0 && cur.state != State.CONNECTING) break
-            Thread.sleep(100) // binder-поток, не главный — ждать здесь можно
+            Thread.sleep(100) // a binder thread, not the main one: waiting here is fine
         }
-        return reply(ctx, ok = VpnState.state == State.CONNECTED)
+        val snap = VpnState.current
+        return when {
+            snap.state == State.CONNECTED -> reply(ctx, ok = true)
+            // The state explains the failure itself.
+            snap.code != null -> reply(ctx, ok = false, code = snap.code, error = snap.error)
+            // No verdict yet (for example the engine is still starting): ok=false must still carry a code.
+            else -> reply(
+                ctx, ok = false, code = Code.NOT_CONNECTED,
+                error = "the tunnel is not connected yet (state ${snap.state}): poll status",
+            )
+        }
     }
 
     private fun stop(ctx: Context): String {
@@ -165,88 +177,110 @@ class ControlProvider : ContentProvider() {
     }
 
     /**
-     * remove: выключить VPN и стереть прокси и ссылку смены IP.
-     * Порядок важен: сначала stop (enabled=false, tun закрыт — у телефона снова прямая сеть),
-     * потом стираем данные. enabled=false заодно не даст BootReceiver/START_STICKY поднять VPN.
+     * remove: turn the VPN off and delete the proxy and the rotation link.
+     * The order matters: first stop (enabled=false, the tun is closed, the phone has direct
+     * network again), then delete the data. enabled=false also keeps BootReceiver/START_STICKY
+     * from bringing the VPN back.
      */
     private fun remove(ctx: Context): String {
         doStop(ctx)
         ConfigStore.clearAll(ctx)
         VpnState.clearIp()
-        return reply(ctx, ok = VpnState.state != State.CONNECTED && VpnState.state != State.CONNECTING)
+        val state = VpnState.state
+        if (state == State.CONNECTED || state == State.CONNECTING) {
+            return reply(
+                ctx, ok = false, code = Code.NOT_STOPPED,
+                error = "the settings are deleted, but the tunnel did not stop in time (state $state): poll status",
+            )
+        }
+        return reply(ctx, ok = true)
     }
 
     // ---------- ip ----------
 
-    /** Свежая проверка IP через прокси (запрос из приложения, мимо tun). */
+    /** A fresh IP check through the proxy (the request comes from the app, around the tun). */
     private fun ip(ctx: Context): String {
-        val proxy = proxyOrNull(ctx)
-            ?: return reply(ctx, ok = false, error = "прокси не задана или повреждена: выполните set")
-        // VPN работает -> проверку делает сам сервис (она же обновит CONNECTED/ERROR).
-        // Иначе (VPN выключен) проверяем прямо здесь: через прокси, мимо tun.
+        val proxy = proxyOrNull(ctx) ?: return noProxyReply(ctx)
+        // The VPN is running -> the service does the check itself (it also updates CONNECTED/ERROR).
+        // Otherwise (the VPN is off) check right here: through the proxy, around the tun.
         val r = ProxyVpnService.instance?.checkIpFromControl(START_TIMEOUT_MS)
             ?: runCatching { IpCheck.check(proxy) }.onSuccess { VpnState.setIp(it.ip, it.ms) }
-        return reply(ctx, ok = r.isSuccess, error = r.exceptionOrNull()?.let { IpCheck.describe(it) })
+        val e = r.exceptionOrNull()
+        return reply(ctx, ok = r.isSuccess, code = e?.let { IpCheck.code(it) }, error = e?.let { IpCheck.describe(it) })
     }
 
-    // ---------- ссылка смены IP ----------
+    // ---------- rotation link ----------
 
     private fun rotateUrl(ctx: Context, arg: String?): String {
         val s = arg?.trim().orEmpty()
         val u = try { URI(s) } catch (e: Exception) { null }
         if (u == null || u.scheme?.lowercase() !in setOf("http", "https") || u.host.isNullOrEmpty()) {
-            // Саму строку в ответ не включаем: в ней токен.
-            return reply(ctx, ok = false, error = "невалидная ссылка: нужна http:// или https:// с хостом")
+            // The string itself does not go into the answer: it holds the token.
+            return reply(
+                ctx, ok = false, code = Code.INVALID_ROTATE_URL,
+                error = "invalid rotation link: it must be http:// or https:// with a host",
+            )
         }
         ConfigStore.saveRotateUrl(ctx, s)
-        Log.i(TAG, "rotate-url сохранена: ${maskUrl(s)}")
+        Log.i(TAG, "rotate-url saved: ${maskUrl(s)}")
         return reply(ctx, ok = true)
     }
 
-    /** rotate-mode direct|proxy — как открывать ссылку смены IP. */
+    /** rotate-mode direct|proxy: how to open the rotation link. */
     private fun rotateMode(ctx: Context, arg: String?): String {
         when (arg?.trim()) {
             "direct" -> ConfigStore.setRotateViaProxy(ctx, false)
             "proxy" -> ConfigStore.setRotateViaProxy(ctx, true)
-            else -> return reply(ctx, ok = false, error = "нужно --arg direct или --arg proxy")
+            else -> return reply(
+                ctx, ok = false, code = Code.INVALID_ROTATE_MODE,
+                error = "expected --arg direct or --arg proxy",
+            )
         }
         return reply(ctx, ok = true)
     }
 
     /**
-     * rotate: старый IP → GET по ссылке → опрос IP каждые 2 с до 60 с.
-     * Туннель не перезапускаем: выходной IP меняет провайдер у себя, а tun2proxy
-     * открывает к прокси новое соединение на каждое соединение приложения.
+     * rotate: old IP -> GET the link -> poll the IP every 2 s for up to 60 s.
+     * The tunnel is not restarted: the provider changes the exit IP on its side, and tun2proxy
+     * opens a new connection to the proxy for every connection an app makes.
      */
     private fun rotate(ctx: Context): String {
         val t0 = SystemClock.elapsedRealtime()
         val link = try {
             ConfigStore.loadRotateUrl(ctx)
         } catch (e: Exception) {
-            return reply(ctx, ok = false, error = "ссылка повреждена, задайте заново: rotate-url")
-        } ?: return reply(ctx, ok = false, error = "ссылка не задана")
-        val proxy = proxyOrNull(ctx)
-            ?: return reply(ctx, ok = false, error = "прокси не задана или повреждена: выполните set")
+            return reply(
+                ctx, ok = false, code = Code.ROTATE_URL_CORRUPT,
+                error = "the saved rotation link is damaged: run rotate-url again",
+            )
+        } ?: return reply(ctx, ok = false, code = Code.NO_ROTATE_URL, error = "no rotation link is set: run rotate-url first")
+        val proxy = proxyOrNull(ctx) ?: return noProxyReply(ctx)
 
         val oldIp = runCatching { IpCheck.check(proxy).ip }.getOrNull()
         val via = if (ConfigStore.isRotateViaProxy(ctx)) proxy else null
 
-        // GET по ссылке. Ошибку провайдера возвращаем кодом и обрезанным телом — без токена.
+        // GET the link. A provider error is returned as the HTTP code and a cut body, without the token.
         val resp = try {
             HttpVia.get(URL(link), via, ROTATE_HTTP_TIMEOUT_MS)
         } catch (e: Exception) {
-            return reply(ctx, ok = false, error = "ссылка смены IP недоступна: ${e.javaClass.simpleName}") {
+            return reply(
+                ctx, ok = false, code = Code.ROTATE_URL_UNREACHABLE,
+                error = "the rotation link is unreachable: ${e.javaClass.simpleName}",
+            ) {
                 put("old_ip", oldIp ?: JSONObject.NULL)
             }
         }
         if (resp.code !in 200..299) {
             val body = scrub(resp.body, link).replace(Regex("\\s+"), " ").trim().take(200)
-            return reply(ctx, ok = false, error = "провайдер ответил HTTP ${resp.code}: $body") {
+            return reply(
+                ctx, ok = false, code = Code.ROTATE_HTTP_ERROR,
+                error = "the provider answered HTTP ${resp.code}: $body",
+            ) {
                 put("old_ip", oldIp ?: JSONObject.NULL)
             }
         }
 
-        // Ждём новый IP.
+        // Wait for the new IP.
         var newIp: String? = null
         val deadline = SystemClock.elapsedRealtime() + ROTATE_WAIT_MS
         while (SystemClock.elapsedRealtime() < deadline) {
@@ -259,16 +293,14 @@ class ControlProvider : ContentProvider() {
             Thread.sleep(ROTATE_POLL_MS)
         }
         val changed: Boolean? = if (oldIp == null || newIp == null) null else newIp != oldIp
-        return reply(
-            ctx,
-            ok = changed == true,
-            error = when {
-                changed == true -> null
-                newIp == null -> "после смены IP прокси не отвечает 60 с"
-                oldIp == null -> "старый IP не удалось узнать — смену подтвердить нельзя"
-                else -> "IP не сменился за 60 с"
-            },
-        ) {
+        val waitS = ROTATE_WAIT_MS / 1000
+        val (code, error) = when {
+            changed == true -> null to null
+            newIp == null -> Code.ROTATE_NO_IP to "the proxy did not answer for $waitS s after the rotation"
+            oldIp == null -> Code.ROTATE_OLD_IP_UNKNOWN to "the old IP is unknown, so the change cannot be confirmed"
+            else -> Code.IP_UNCHANGED to "the IP did not change within $waitS s"
+        }
+        return reply(ctx, ok = changed == true, code = code, error = error) {
             put("old_ip", oldIp ?: JSONObject.NULL)
             put("new_ip", newIp ?: JSONObject.NULL)
             put("changed", changed ?: JSONObject.NULL)
@@ -278,9 +310,20 @@ class ControlProvider : ContentProvider() {
 
     // ---------- helpers ----------
 
+    private fun dyingReply(ctx: Context): String =
+        reply(ctx, ok = false, code = Code.PROCESS_EXITING, error = ProxyVpnService.DYING_MSG)
+
+    /** For commands that need a usable proxy: tells "never set" from "saved but unreadable". */
+    private fun noProxyReply(ctx: Context): String =
+        if (ConfigStore.hasProxy(ctx)) {
+            reply(ctx, ok = false, code = Code.PROXY_CORRUPT, error = ConfigStore.CORRUPT_MSG)
+        } else {
+            reply(ctx, ok = false, code = Code.NO_PROXY, error = "no proxy is set: run set first")
+        }
+
     private fun loadProxyOrNull(ctx: Context): String? =
         try { ConfigStore.loadProxy(ctx) } catch (e: Exception) {
-            Log.e(TAG, "не удалось расшифровать прокси: ${e.javaClass.name}")
+            Log.e(TAG, "could not decrypt the proxy: ${e.javaClass.name}")
             null
         }
 
@@ -288,8 +331,8 @@ class ControlProvider : ContentProvider() {
         loadProxyOrNull(ctx)?.let { runCatching { ProxyUrl.parse(it) }.getOrNull() }
 
     /**
-     * https://api.example.com/change?key=SECRET -> https:// + "***.example.com" + маска пути
-     * Видны только две последние метки домена: токен бывает и в поддомене.
+     * https://api.example.com/change?key=SECRET -> https:// + "***.example.com" + a masked path
+     * Only the last two labels of the domain stay visible: a token can be in a subdomain too.
      */
     private fun maskUrl(s: String): String = runCatching {
         val u = URI(s)
@@ -298,7 +341,7 @@ class ControlProvider : ContentProvider() {
         "${u.scheme}://$host/***"
     }.getOrDefault("<invalid>")
 
-    /** Вырезает из текста части ссылки, похожие на токен: сегменты пути и значения параметров. */
+    /** Cuts out of the text every part of the link that may be a token: path segments and parameter values. */
     private fun scrub(text: String, link: String): String {
         var out = text
         val u = runCatching { URI(link) }.getOrNull() ?: return out
@@ -306,7 +349,7 @@ class ControlProvider : ContentProvider() {
         u.rawPath?.split('/')?.let { secrets += it }
         u.rawQuery?.split('&')?.forEach { secrets += it.substringAfter('=') }
         u.rawUserInfo?.let { secrets += it.split(':') }
-        u.host?.split('.')?.dropLast(2)?.let { secrets += it } // поддомены (токен может быть там)
+        u.host?.split('.')?.dropLast(2)?.let { secrets += it } // subdomains (the token may be there)
         secrets.flatMap { listOf(it, runCatching { java.net.URLDecoder.decode(it, "UTF-8") }.getOrDefault(it)) }
             .filter { it.length >= 4 }
             .sortedByDescending { it.length }
@@ -315,24 +358,30 @@ class ControlProvider : ContentProvider() {
     }
 
     /**
-     * {"ok":true,"state":"CONNECTED","ip":"1.2.3.4","error":null, ...}
-     * ip/ip_at/ip_ms — последняя успешная проверка (без нового запроса).
-     * proxy и rotate_url — только в маскированном виде.
+     * {"ok":true,"state":"CONNECTED","ip":"1.2.3.4","code":null,"error":null, ...}
+     * code/error: the ones given by the command; if it gives none, the ones of the current
+     * state (so `status` shows why the state is ERROR). They are always both set or both null.
+     * ip/ip_at/ip_ms: the last successful check (no new request).
+     * proxy and rotate_url: only masked.
      */
     private fun reply(
         ctx: Context,
         ok: Boolean,
+        code: Code? = null,
         error: String? = null,
         extra: JSONObject.() -> Unit = {},
     ): String {
         val snap = VpnState.current
+        val outCode = code ?: snap.code
+        val outError = if (code != null) error else snap.error
         val proxyMasked = proxyOrNull(ctx)?.masked
         val rotateMasked = runCatching { ConfigStore.loadRotateUrl(ctx) }.getOrNull()?.let { maskUrl(it) }
         return JSONObject()
             .put("ok", ok)
             .put("state", snap.state.name)
             .put("ip", snap.ip ?: JSONObject.NULL)
-            .put("error", error ?: snap.error ?: JSONObject.NULL)
+            .put("code", outCode?.name ?: JSONObject.NULL)
+            .put("error", outError ?: JSONObject.NULL)
             .put("ip_at", if (snap.ipAt > 0) Instant.ofEpochMilli(snap.ipAt).toString() else JSONObject.NULL)
             .put("ip_ms", if (snap.ipAt > 0) snap.ipMs else JSONObject.NULL)
             .put("enabled", ConfigStore.isEnabled(ctx))
@@ -343,8 +392,8 @@ class ControlProvider : ContentProvider() {
             .toString()
     }
 
-    // Таблиц и файлов нет. Методы всё равно доступны любому приложению (provider exported),
-    // поэтому в каждом — та же проверка uid, а потом пустой ответ.
+    // There are no tables and no files. Still, any app can call these methods (the provider is
+    // exported), so each one does the same uid check and then returns an empty answer.
     override fun query(u: Uri, p: Array<String>?, s: String?, a: Array<String>?, o: String?): Cursor? {
         enforceCaller(); return null
     }
@@ -357,10 +406,10 @@ class ControlProvider : ContentProvider() {
     override fun delete(uri: Uri, s: String?, a: Array<String>?): Int {
         enforceCaller(); return 0
     }
-    // openAssetFile/openTypedAssetFile по умолчанию сводятся к openFile.
+    // openAssetFile/openTypedAssetFile fall back to openFile by default.
     override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor? {
-        enforceCaller(); throw FileNotFoundException("файлов нет")
+        enforceCaller(); throw FileNotFoundException("this provider has no files")
     }
-    // getType по контракту Android доступен всем без разрешений; ничего не раскрывает.
+    // By Android's contract getType is open to everyone without permissions; it reveals nothing.
     override fun getType(uri: Uri): String? = null
 }

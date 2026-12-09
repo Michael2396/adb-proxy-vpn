@@ -1,4 +1,4 @@
-// Корневой файл: только объявляет версию Android Gradle Plugin (AGP) для модулей.
+// Root file: only declares the Android Gradle Plugin (AGP) version for the modules.
 plugins {
     id("com.android.application") version "9.5.3" apply false
 }

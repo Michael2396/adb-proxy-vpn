@@ -1,4 +1,4 @@
-// Откуда Gradle берёт плагины и библиотеки, и из каких модулей состоит проект.
+// Where Gradle gets plugins and libraries, and which modules the project has.
 pluginManagement {
     repositories {
         google()
@@ -15,4 +15,4 @@ dependencyResolutionManagement {
 }
 rootProject.name = "adb-proxy-vpn"
 include(":app")
-include(":uidtest") // тестовое приложение «чужой uid» (scripts/test-foreign-uid.sh)
+include(":uidtest") // test app "foreign uid" (scripts/test-foreign-uid.sh)

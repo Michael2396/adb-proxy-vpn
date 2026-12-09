@@ -7,15 +7,15 @@ import android.os.Bundle
 import android.util.Log
 
 /**
- * Прозрачная activity без UI: только выдаёт согласие на VPN через системный диалог.
- * VpnService.prepare() возвращает:
- *  - null — согласие уже есть, делать нечего;
- *  - Intent — диалог «Разрешить подключение к VPN?», его может показать только activity.
+ * A transparent activity without UI: it only gets the VPN consent through the system dialog.
+ * VpnService.prepare() returns:
+ *  - null: consent is already given, nothing to do;
+ *  - an Intent: the "Allow VPN connection?" dialog, which only an activity can show.
  *
- * VPN она НЕ запускает и флаг enabled НЕ трогает: activity exported (иначе её не открыть
- * через `adb shell am start`), а значит, её может открыть любое приложение. Включение —
- * только через ControlProvider (start/set), где проверяется uid.
- * Обычно не нужна: `appops set io.github.michael2396.adbproxyvpn ACTIVATE_VPN allow` даёт согласие без диалога.
+ * It does NOT start the VPN and does NOT touch the enabled flag: the activity is exported
+ * (otherwise `adb shell am start` could not open it), so any app can open it. The VPN is
+ * turned on only through ControlProvider (start/set), which checks the uid.
+ * Usually not needed: `appops set io.github.michael2396.adbproxyvpn ACTIVATE_VPN allow` gives consent without a dialog.
  */
 class ConsentActivity : Activity() {
 
@@ -25,10 +25,10 @@ class ConsentActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        if (savedInstanceState != null) return // пересоздание (поворот) — диалог уже открыт
+        if (savedInstanceState != null) return // recreated (rotation): the dialog is already open
         val consent = VpnService.prepare(this)
         if (consent == null) {
-            Log.i(ProxyVpnService.TAG, "Согласие на VPN уже есть")
+            Log.i(ProxyVpnService.TAG, "VPN consent is already given")
             finish()
         } else {
             startActivityForResult(consent, REQ_VPN)
@@ -37,7 +37,7 @@ class ConsentActivity : Activity() {
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         val granted = requestCode == REQ_VPN && resultCode == RESULT_OK
-        Log.i(ProxyVpnService.TAG, if (granted) "Согласие на VPN получено" else "Согласие на VPN не получено")
+        Log.i(ProxyVpnService.TAG, if (granted) "VPN consent granted" else "VPN consent not granted")
         finish()
     }
 }

@@ -1,6 +1,6 @@
-// Тестовое приложение «чужой uid» (этап 6, пункт 2). В ферму не ставится.
-// Проверяет, что пульт content://io.github.michael2396.adbproxyvpn.ctl отказывает любому приложению,
-// кроме adb shell и root. Запуск: scripts/test-foreign-uid.sh <SERIAL>.
+// Test app "foreign uid" (stage 6, item 2). Not installed on the farm.
+// Checks that the control provider content://io.github.michael2396.adbproxyvpn.ctl refuses any app
+// except adb shell and root. Run: scripts/test-foreign-uid.sh <SERIAL>.
 plugins {
     id("com.android.application")
 }

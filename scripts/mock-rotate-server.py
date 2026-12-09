@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Мок «ссылки смены IP» для тестов (scripts/test-all.sh).
+"""Mock of the "change IP" link for tests (scripts/test-all.sh).
 
-    python3 scripts/mock-rotate-server.py            # слушает 127.0.0.1:8099
-    adb reverse tcp:8099 tcp:8099                    # телефон видит его как 127.0.0.1:8099
+    python3 scripts/mock-rotate-server.py            # listens on 127.0.0.1:8099
+    adb reverse tcp:8099 tcp:8099                    # the phone sees it as 127.0.0.1:8099
 
   GET /rotate...      -> 200 {"status":"ok"}
-  GET /fail?key=TOKEN -> 500, тело содержит TOKEN (проверяем, что приложение его вырезает)
+  GET /fail?key=TOKEN -> 500, body contains TOKEN (we check that the app cuts it out)
 
-В свой лог пишет только путь без ?query — токен не печатается.
+It writes only the path without ?query to its own log - the token is not printed.
 """
 import http.server
 import sys
@@ -31,7 +31,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def log_message(self, *args):
-        pass  # стандартный лог печатает весь путь вместе с токеном
+        pass  # the standard log prints the whole path together with the token
 
 
 http.server.HTTPServer(("127.0.0.1", 8099), Handler).serve_forever()

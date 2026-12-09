@@ -55,7 +55,7 @@ downloads them.
 ### Debug or release?
 
 - **Debug build** — for a test phone. It is debuggable (`run-as` works, so `adb shell` can read
-  the app's data) and contains the test command `debug-hang`. `scripts/test-all.sh` needs it.
+  the app's data) and contains the test commands `debug-hang` and `debug-slow-resolve`. `scripts/test-all.sh` needs it.
 - **Release build** — for phones that do real work. It has no test hooks and is not
   debuggable. Gradle produces an unsigned APK; sign it with your own key:
 
@@ -124,7 +124,7 @@ invalid percent-encoding or invalid UTF-8 is rejected, and nothing is saved.
 Every command returns one JSON object:
 
 ```json
-{"ok":true,"state":"CONNECTED","ip":"203.0.113.7","error":null,
+{"ok":true,"state":"CONNECTED","ip":"203.0.113.7","code":null,"error":null,
  "ip_at":"2026-12-09T12:56:11.279Z","ip_ms":344,"enabled":true,
  "proxy":"socks5://farm:***@127.0.0.1:1080","rotate_url":null,"rotate_mode":"direct"}
 ```
@@ -134,26 +134,67 @@ Every command returns one JSON object:
 | `ok` | Whether the command succeeded. |
 | `state` | `STOPPED`, `CONNECTING`, `CONNECTED` (exit IP confirmed through the proxy), `ERROR`, `REVOKED` (the system or the user turned the VPN off), `NO_CONSENT`. |
 | `ip`, `ip_at`, `ip_ms` | Last successful IP check, when it ran, and how long the request took. |
-| `error` | Error text, or `null`. |
+| `code` | A stable error code (see [Error codes](#error-codes)), or `null`. **Scripts should match on this field.** |
+| `error` | The same error as English text for people, or `null`. The wording may change between versions. |
 | `enabled` | The operator wants the VPN on. Used after a reboot. |
 | `proxy`, `rotate_url` | Masked: the password and the link's path and query are replaced with `***`. |
 
-> Error texts are currently in Russian. The `state` and `ok` fields are stable and are meant
-> for scripts.
+`code` and `error` are always both set or both `null`. An answer with `ok:false` always has a
+`code`. An answer with `ok:true` can have one too: `status` always succeeds, and it shows the
+code of the current state (for example `ENGINE_CRASHED` while the state is `ERROR`).
+
+### Error codes
+
+| Code | Returned by | Meaning |
+|---|---|---|
+| `UNKNOWN_COMMAND` | any | There is no such `--method`. |
+| `INVALID_PROXY_URL` | `set` | The proxy URL was rejected; `error` says why. Nothing was saved, and a running tunnel was not touched. Also the state code if a stored URL fails validation at start. |
+| `INVALID_ROTATE_URL` | `rotate-url` | The link is not `http://` or `https://` with a host. Nothing was saved. |
+| `INVALID_ROTATE_MODE` | `rotate-mode` | The value is not `direct` or `proxy`. |
+| `NO_PROXY` | `start`, `ip`, `rotate`, state | No proxy is saved. Run `set`. |
+| `PROXY_CORRUPT` | `start`, `ip`, `rotate`, state | The saved proxy cannot be decrypted (the Keystore key is lost or the file is damaged). Run `set` again. |
+| `NO_ROTATE_URL` | `rotate` | No rotation link is saved. Run `rotate-url`. |
+| `ROTATE_URL_CORRUPT` | `rotate` | The saved rotation link cannot be decrypted. Run `rotate-url` again. |
+| `NO_CONSENT` | `set`, `start`, state | The VPN consent is missing (state `NO_CONSENT`). See [Install on a phone](#install-on-a-phone). |
+| `FGS_START_DENIED` | `set`, `start`, state | Android refused to start the foreground service from the background. |
+| `ESTABLISH_FAILED` | state | `VpnService.Builder.establish()` threw. The tun is closed. |
+| `NOT_CONNECTED` | `set`, `start` | The command waited about 30 s and the tunnel has no verdict yet. Poll `status`. (If the wait ends during a restart pause, the code is `ENGINE_RESTARTING` instead.) |
+| `NOT_STOPPED` | `remove` | The settings are deleted, but the tunnel did not stop in time. Poll `status`. |
+| `ENGINE_RESTARTING` | state | An attempt failed (the engine exited, or the proxy host name did not resolve) and will be repeated (state `CONNECTING`); `error` has the reason, the delay and the attempt number. |
+| `ENGINE_CRASHED` | state | The first attempt and 5 restarts in a row failed (state `ERROR`); `error` has the last reason. It waits for a network change or `start`. |
+| `ENGINE_HUNG` | `set`, `start`, state | The engine did not stop. Traffic is blocked. Run `stop`, then `start`. |
+| `PROCESS_EXITING` | `set`, `start`, state | The app's process is ending after an engine hang. Nothing was changed; repeat the command 3 s later. |
+| `VPN_REVOKED` | state | The system or the user turned the VPN off (state `REVOKED`). |
+| `PROXY_UNREACHABLE` | `ip`, state | The app cannot connect to the proxy's host and port. |
+| `PROXY_AUTH_FAILED` | `ip`, state | The proxy rejected the login or password, or does not offer username/password authentication, or the login or password is longer than 255 bytes. |
+| `PROXY_REFUSED` | `ip`, state | The proxy accepted the login but refused or dropped the connection; `error` has the SOCKS or HTTP code. |
+| `IP_CHECK_FAILED` | `ip`, state | The IP check failed for another reason (timeout, TLS, both IP services down); `error` has a short reason, usually the exception type. |
+| `ROTATE_URL_UNREACHABLE` | `rotate` | The request to the rotation link failed. |
+| `ROTATE_HTTP_ERROR` | `rotate` | The provider answered with a non-2xx HTTP code; `error` has the code and the start of the body. |
+| `ROTATE_NO_IP` | `rotate` | After the rotation the proxy did not answer for 60 s. |
+| `ROTATE_OLD_IP_UNKNOWN` | `rotate` | The IP before the rotation could not be read, so a change cannot be confirmed. |
+| `IP_UNCHANGED` | `rotate` | The exit IP was still the same after 60 s. |
+| `INTERNAL_ERROR` | any | An unexpected exception; `error` has its type, logcat has more. |
+
+"state" in the second column means: the code is stored with the tunnel state, so `status` (and
+any other command that reports no error of its own) shows it until the state changes.
+`set` and `start` wait for the result of their start attempt. If it fails, they return the
+code of the resulting state, so **any code marked "state" can also come from `set` and
+`start`**. For example, `set` with a wrong password answers `PROXY_AUTH_FAILED`.
 
 ### Examples
 
-These are real responses from the test rig; the IPs are replaced with documentation addresses.
+The responses have the shape the test rig returns; the IPs are documentation addresses.
 
 ```sh
 # set: valid URL. The password contains ' and &, so it is quoted for the phone's shell (see below).
 $ ./scripts/set-proxy.sh $SERIAL "socks5://farm:p'a&s%3As%40@127.0.0.1:1080"
-{"ok":true,"state":"CONNECTED","ip":"203.0.113.7","error":null,...,"enabled":true,
+{"ok":true,"state":"CONNECTED","ip":"203.0.113.7","code":null,"error":null,...,"enabled":true,
  "proxy":"socks5://farm:***@127.0.0.1:1080",...}
 
 # set: invalid URL. Nothing is saved, and a running tunnel is not touched.
 $ ... --method set --arg 'ftp://u:p@1.2.3.4:1080'
-{"ok":false,"state":"STOPPED",...,"error":"невалидная строка прокси: схема должна быть socks5:// или http://",...}
+{"ok":false,"state":"STOPPED",...,"code":"INVALID_PROXY_URL","error":"invalid proxy URL: the scheme must be socks5:// or http://",...}
 #   other rejections: no password, %ZZ, %FF (invalid UTF-8), port 99999, a path such as /x, an empty --arg
 
 # ip
@@ -168,11 +209,11 @@ $ ... --method remove
 
 # The stored ciphertext is damaged (for example, the Keystore key is lost)
 $ ... --method start
-{"ok":false,...,"error":"прокси повреждена, выполните set заново",...}     # "proxy is damaged, run set again"
+{"ok":false,...,"code":"PROXY_CORRUPT","error":"the saved proxy is damaged: run set again",...}
 
 # The proxy host does not resolve: 5 restarts with backoff, then ERROR. The kill switch stays on.
 $ ... --method status
-{"ok":true,"state":"ERROR",...,"error":"движок падал 5 раз подряд (код -4); ждём смены сети или команду start",...}
+{"ok":true,"state":"ERROR",...,"code":"ENGINE_CRASHED","error":"5 restart attempts in a row failed (last: the proxy host did not resolve (UnknownHostException)): waiting for a network change or a start command",...}
 ```
 
 ### IP rotation
@@ -187,19 +228,19 @@ $ ... --method rotate
 
 # Real responses from the test rig (a local proxy, so the IP cannot change):
 $ ... --method rotate                          # no link saved yet
-{"ok":false,...,"error":"ссылка не задана"}                                # "link is not set"
+{"ok":false,...,"code":"NO_ROTATE_URL","error":"no rotation link is set: run rotate-url first"}
 $ ... --method rotate-url --arg 'ftp://example.com/x'
-{"ok":false,...,"error":"невалидная ссылка: нужна http:// или https:// с хостом"}
+{"ok":false,...,"code":"INVALID_ROTATE_URL","error":"invalid rotation link: it must be http:// or https:// with a host"}
 $ ... --method rotate                          # the provider answers 500 and echoes the token
-{"ok":false,...,"error":"провайдер ответил HTTP 500: error: token *** is expired, contact support","old_ip":"203.0.113.7"}
+{"ok":false,...,"code":"ROTATE_HTTP_ERROR","error":"the provider answered HTTP 500: error: token *** is expired, contact support","old_ip":"203.0.113.7"}
 $ ... --method rotate                          # the provider answers 200, the IP stays the same
-{"ok":false,...,"error":"IP не сменился за 60 с","old_ip":"203.0.113.7","new_ip":"203.0.113.7","changed":false,"ms":62258}
+{"ok":false,...,"code":"IP_UNCHANGED","error":"the IP did not change within 60 s","old_ip":"203.0.113.7","new_ip":"203.0.113.7","changed":false,"ms":62258}
 ```
 
 The first `rotate` response above (`changed:true`) shows the format only. It has **not** been
 observed on a real device yet; see [Status](#status).
 
-- `changed:false` with the error `IP не сменился за 60 с` means the IP did not change within 60 s.
+- `changed:false` with the code `IP_UNCHANGED` means the IP did not change within 60 s.
 - If the provider answers with an error, the response contains the HTTP code and the first
   200 characters of the body. Anything that looks like the token (path segments, query values,
   subdomains of the link) is cut out of the body first.
@@ -235,11 +276,11 @@ sends a plain HTTP request with the built-in toybox `nc`.
   holds the tun descriptor, and only the end of the process can close it.
   - On `stop` or `remove` the app ends its own process 1.5 s after answering. The tun
     disappears and the phone has direct internet again. A `set` or `start` sent inside that
-    1.5 s window is refused (`процесс завершается ...: повторите команду через 3 с`) and
-    changes nothing; repeat it 3 s later.
+    1.5 s window is refused with the code `PROCESS_EXITING` and changes nothing; repeat it
+    3 s later.
   - If the hang happens while the VPN must stay on (for example `set` restarts the engine),
-    the state becomes `ERROR` with `движок завис: выполните stop, затем start`. Traffic stays
-    blocked. Send `stop`, then `start`.
+    the state becomes `ERROR` with the code `ENGINE_HUNG`. Traffic stays blocked. Send
+    `stop`, then `start`.
   - A real hang has never been observed. These paths are tested with a simulated hang in the
     debug build.
 - **Backoff.** A failed engine is restarted after 1, 2, 5, 10 and 10 s. After 5 failures in a
@@ -361,8 +402,12 @@ Everything here was observed on one phone: a ZTE Z2467 with Android 15 (API 35).
   - `run()` returning `0` does not mean success. If argument parsing fails, the error is lost
     before the logger starts, and `run()` still returns 0. The app treats every exit of `run()`
     that it did not ask for as a crash.
-  - tun2proxy resolves the proxy host when it starts. Without network or DNS it exits with
-    `-4`, and the backoff takes over.
+  - tun2proxy resolves the proxy host inside `run()` and cannot be stopped meanwhile. On the
+    mobile network of the test phone the lookup of a name that does not exist took 12 and 27 s,
+    and a `set` or `stop` in that window ended in `ENGINE_HUNG`. So the app resolves the name
+    itself (8 s limit, IPv4 preferred) and gives the engine an IP address. A failed lookup is
+    a failed attempt, and the backoff takes over. The name is resolved again at every engine
+    start, not while the engine runs.
   - microsocks reads each SOCKS message with a single `recv()`, so the app's own SOCKS client
     sends each message with a single `write()`.
 
@@ -370,19 +415,19 @@ Everything here was observed on one phone: a ZTE Z2467 with Android 15 (API 35).
 
 | Script | What it checks | Time |
 |---|---|---|
-| `scripts/test-all.sh <SERIAL>` | Every scenario (100 checks): validation, start/stop/remove, `ip`, the tunnel IP, rotation (with a local mock), network changes, an IPv6 leak check on the mobile network (skipped if the SIM has no IPv6), damaged ciphertext, backoff and kill switch, a hung engine, a foreign uid, no password or token in logcat. It brings up its own rig (microsocks, mock server, `adb reverse`) and removes it afterwards. **It wipes the saved proxy, clears logcat and toggles Wi-Fi and airplane mode.** It refuses to run unless the phone has a **debug** build, and it asks you to type the serial (or set `TEST_PHONE=1`). | ~7 min |
+| `scripts/test-all.sh <SERIAL>` | Every scenario (116 checks): validation, start/stop/remove, `ip`, the tunnel IP, rotation (with a local mock), network changes, an IPv6 leak check on the mobile network (skipped if the SIM has no IPv6), damaged ciphertext, backoff and kill switch, a hung engine, a foreign uid, no password or token in logcat. It brings up its own rig (microsocks, mock server, `adb reverse`) and removes it afterwards. **It wipes the saved proxy, clears logcat and toggles Wi-Fi and airplane mode.** It refuses to run unless the phone has a **debug** build, and it asks you to type the serial (or set `TEST_PHONE=1`). | ~7 min |
 | `scripts/smoke.sh <SERIAL> [-]` | For a working phone; changes no settings. Checks: `status`, the `ip` result equals the tunnel IP, no clear-text proxy password in logcat. Pass the proxy URL on stdin (`-`) for an exact password search; the search runs on the computer. | ~10 s |
 | `scripts/test-foreign-uid.sh <SERIAL>` | Installs the `uidtest` app (its own uid) and calls every provider entry point from it. Expects a `SecurityException` from all of them except `getType`, and no change in state. | ~10 s |
-| `scripts/check-release-no-hooks.sh` | The release APK contains no test hook (`debug-hang` exists only in `app/src/debug`). | 1 s |
+| `scripts/check-release-no-hooks.sh` | The release APK contains no test hooks (`debug-hang` and `debug-slow-resolve` exist only in `app/src/debug`). | 1 s |
 
-Logs go to `test-results/`. The scripts were run only against Android 15; they use toybox
+Logs go to `test-results/` (the test log and the app's own log lines for the run). While it runs, `test-all.sh` enlarges the phone's log buffer to 16 MiB and restores the previous size at the end. The scripts were run only against Android 15; they use toybox
 `nc -4`, which was not checked on older Android versions.
 
 ## Status
 
 Version 0.1. One developer, one test phone (ZTE Z2467, Android 15).
 
-**Verified on the phone** (by `scripts/test-all.sh`, 100 checks, all passing):
+**Verified on the phone** (by `scripts/test-all.sh`, 116 checks, all passing):
 
 - `set`, `start`, `stop`, `remove`, `status`, `ip`, with valid and invalid input.
 - The tunnel carries the traffic of other apps, and the exit IP equals the proxy's IP.
@@ -417,7 +462,6 @@ Version 0.1. One developer, one test phone (ZTE Z2467, Android 15).
 ## Limitations
 
 - arm64-v8a only.
-- Error messages are in Russian.
 - The app does not protect against a malicious root user or a compromised ADB host: both are
   trusted by design.
 

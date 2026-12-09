@@ -1,20 +1,20 @@
 #!/bin/zsh
-# Быстрая проверка рабочего телефона на ферме (~10 с). Настройки на телефоне НЕ меняет.
+# Quick check of a working phone on the farm (~10 s). Does NOT change settings on the phone.
 #
 #   ./scripts/smoke.sh <SERIAL>
-#   ./scripts/smoke.sh <SERIAL> -        # + строку прокси со stdin: точная проверка пароля в logcat
-#   PROXY_URL='socks5://...' ./scripts/smoke.sh <SERIAL>     # то же через переменную окружения
+#   ./scripts/smoke.sh <SERIAL> -        # + proxy string from stdin: exact password check in logcat
+#   PROXY_URL='socks5://...' ./scripts/smoke.sh <SERIAL>     # same through an environment variable
 #
-# Проверки:
+# Checks:
 #   1. status: ok, CONNECTED, enabled=true.
-#   2. ip: свежая проверка IP через прокси (меняет только состояние в памяти — ip/время проверки,
-#      конфиг не трогает).
-#   3. IP через туннель (как у обычных приложений: tun -> tun2proxy -> прокси) == IP из шага 2.
-#   4. logcat: нет строк прокси с открытым паролем (scheme://user:pass@, где pass не ***)
-#      в логах приложения; если строка прокси дана — 0 совпадений самого пароля во всём logcat.
-#      Пароль на телефон не отправляется: logcat скачивается и ищется на Mac.
+#   2. ip: a fresh IP check through the proxy (changes only in-memory state - ip/check time,
+#      does not touch the config).
+#   3. IP through the tunnel (like normal apps: tun -> tun2proxy -> proxy) == IP from step 2.
+#   4. logcat: no proxy strings with an open password (scheme://user:pass@, where pass is not ***)
+#      in the app logs; if a proxy string is given - 0 matches of the password itself in the whole logcat.
+#      The password is not sent to the phone: logcat is downloaded and searched on the Mac.
 #
-# Код выхода: 0 — всё PASS, 1 — есть FAIL. Журнал — test-results/smoke-<SERIAL>-<время>.log.
+# Exit code: 0 - all PASS, 1 - there is FAIL. Log - test-results/smoke-<SERIAL>-<time>.log.
 set -uo pipefail
 
 SERIAL="${1:?usage: smoke.sh <SERIAL> [-]}"
@@ -48,39 +48,39 @@ j=$(ctl status)
 if [[ "$(jf "$j" ok)" == true && "$(jf "$j" state)" == CONNECTED && "$(jf "$j" enabled)" == true ]]; then
   ok "status: CONNECTED, enabled=true"
 else
-  bad "status: ожидали ok=true, CONNECTED, enabled=true" "ответ: $j"
+  bad "status: expected ok=true, CONNECTED, enabled=true" "reply: $j"
 fi
 
-# 2. ip через прокси
+# 2. ip through the proxy
 j=$(ctl ip)
 PIP=$(jf "$j" ip)
 if [[ "$(jf "$j" ok)" == true && "$PIP" != null && -n "$PIP" ]]; then
-  ok "ip через прокси: $PIP ($(jf "$j" ip_ms) мс)"
+  ok "ip through the proxy: $PIP ($(jf "$j" ip_ms) ms)"
 else
-  bad "ip через прокси: ожидали ok=true и IP" "ответ: $j"; PIP=""
+  bad "ip through the proxy: expected ok=true and an IP" "reply: $j"; PIP=""
 fi
 
-# 3. IP через туннель (curl на телефоне нет — HTTP руками через toybox nc)
+# 3. IP through the tunnel (no curl on the phone - HTTP by hand through toybox nc)
 TIP=$("${A[@]}" shell '(printf "GET / HTTP/1.0\r\nHost: api.ipify.org\r\n\r\n"; sleep 3) | nc -4 -w 5 api.ipify.org 80 2>/dev/null | tail -1' \
   2>/dev/null | tr -d '\r\n' | grep -Eo '^[0-9a-fA-F.:]+$' || true)
 if [[ -n "$TIP" && "$TIP" == "$PIP" ]]; then
-  ok "IP через туннель = IP прокси"
+  ok "IP through the tunnel = proxy IP"
 else
-  bad "IP через туннель: ожидали '$PIP', получили '${TIP:-<нет ответа>}'"
+  bad "IP through the tunnel: expected '$PIP', got '${TIP:-<no reply>}'"
 fi
 
 # 4. logcat
-LC=$(mktemp); trap 'rm -f "$LC"' EXIT   # копия logcat только на время проверки
+LC=$(mktemp); trap 'rm -f "$LC"' EXIT   # a copy of logcat only for the time of the check
 "${A[@]}" logcat -d -b all > "$LC" 2>/dev/null
-# Строки логов приложения (теги AdbProxyVpn, tun2proxy, AndroidRuntime) с открытым паролем в URL.
+# App log lines (tags AdbProxyVpn, tun2proxy, AndroidRuntime) with an open password in the URL.
 n=$(grep -E ' (AdbProxyVpn|tun2proxy|AndroidRuntime) *:' "$LC" \
     | grep -cE '(socks5|http)://[^/@[:space:]:]+:[^*@[:space:]][^@[:space:]]*@' || true)
-(( n == 0 )) && ok "logcat: строк прокси с открытым паролем — 0" || bad "logcat: строк прокси с открытым паролем — $n"
+(( n == 0 )) && ok "logcat: proxy strings with an open password - 0" || bad "logcat: proxy strings with an open password - $n"
 
 if [[ -n "$URL" ]]; then
-  # Пароль: между первым ':' после scheme:// и последним '@'; ищем и закодированный, и
-  # раскодированный. Строка идёт в python через окружение, шаблоны в grep — через файл:
-  # в аргументах процессов (их видно в `ps`) пароля нет.
+  # Password: between the first ':' after scheme:// and the last '@'; we search both the encoded and
+  # the decoded one. The string goes to python through the environment, the grep patterns - through a file:
+  # the process arguments (visible in `ps`) have no password.
   PATS=$(mktemp); trap 'rm -f "$LC" "$PATS"' EXIT
   SMOKE_URL="$URL" python3 -I -c 'import os, urllib.parse as u
 s = os.environ["SMOKE_URL"].strip()
@@ -89,15 +89,15 @@ p = info.split(":", 1)[1] if ":" in info else ""
 for x in sorted({p, u.unquote(p)}):
     if len(x) >= 4: print(x)' > "$PATS"
   if [[ ! -s "$PATS" ]]; then
-    bad "logcat: пароль не удалось извлечь из строки прокси (или он короче 4 символов)"
+    bad "logcat: could not extract the password from the proxy string (or it is shorter than 4 characters)"
   else
     n=$(grep -cF -f "$PATS" "$LC" || true)
-    (( n == 0 )) && ok "logcat: строк с паролем — 0" || bad "logcat: строк с паролем — $n"
+    (( n == 0 )) && ok "logcat: lines with the password - 0" || bad "logcat: lines with the password - $n"
   fi
 else
-  print "  SKIP  logcat: точная проверка пароля (строка прокси не дана: PROXY_URL или '-')"
+  print "  SKIP  logcat: exact password check (no proxy string given: PROXY_URL or '-')"
 fi
 unset URL
 
-print "== Итог: PASS $PASS, FAIL $FAIL   (журнал: $LOG)"
+print "== Result: PASS $PASS, FAIL $FAIL   (log: $LOG)"
 (( FAIL == 0 ))

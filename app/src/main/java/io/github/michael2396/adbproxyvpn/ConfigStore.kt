@@ -12,15 +12,15 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 /**
- * Хранилище настроек.
+ * Settings storage.
  *
- * Строка прокси хранится только зашифрованной: AES-256-GCM, ключ лежит в Android Keystore.
- * Keystore держит ключ в защищённом хранилище (TEE/StrongBox): приложение может попросить
- * «зашифруй/расшифруй», но сами байты ключа достать нельзя (ни нам, ни через бэкап).
+ * The proxy URL is stored only encrypted: AES-256-GCM, with the key in the Android Keystore.
+ * The Keystore keeps the key in protected hardware (TEE/StrongBox): the app can ask it to
+ * encrypt or decrypt, but nobody can read the key bytes (not the app, not a backup).
  *
- * В SharedPreferences (обычный XML в /data/data/io.github.michael2396.adbproxyvpn/shared_prefs/) лежат:
- *   proxy_enc = base64(iv):base64(шифротекст+тег)   — без ключа бесполезно
- *   enabled   = true/false — «пользователь хотел, чтобы VPN был включён» (для BootReceiver)
+ * SharedPreferences (a plain XML file in /data/data/io.github.michael2396.adbproxyvpn/shared_prefs/) holds:
+ *   proxy_enc = base64(iv):base64(ciphertext+tag)   - useless without the key
+ *   enabled   = true/false - "the operator wants the VPN on" (for BootReceiver)
  */
 object ConfigStore {
     private const val KEYSTORE = "AndroidKeyStore"
@@ -33,13 +33,13 @@ object ConfigStore {
     private const val K_ROTATE = "rotate_enc"
     private const val K_ROTATE_VIA_PROXY = "rotate_via_proxy"
 
-    /** Ответ, когда шифротекст не расшифровать (ключ Keystore пропал, файл испорчен). */
-    const val CORRUPT_MSG = "прокси повреждена, выполните set заново"
+    /** The answer when the ciphertext cannot be decrypted (the Keystore key is lost, the file is damaged). */
+    const val CORRUPT_MSG = "the saved proxy is damaged: run set again"
 
     private fun prefs(ctx: Context): SharedPreferences =
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
-    /** Берём ключ из Keystore; при первом вызове — создаём. */
+    /** Takes the key from the Keystore; creates it on the first call. */
     private fun key(): SecretKey {
         val ks = KeyStore.getInstance(KEYSTORE).apply { load(null) }
         (ks.getKey(KEY_ALIAS, null) as SecretKey?)?.let { return it }
@@ -60,14 +60,14 @@ object ConfigStore {
     @Synchronized
     private fun saveEncrypted(ctx: Context, prefKey: String, plain: String) {
         val c = Cipher.getInstance(TRANSFORMATION)
-        c.init(Cipher.ENCRYPT_MODE, key()) // IV (12 байт) Keystore генерирует сам, случайно
+        c.init(Cipher.ENCRYPT_MODE, key()) // the Keystore generates the IV (12 random bytes) itself
         val ct = c.doFinal(plain.toByteArray(Charsets.UTF_8))
         val value = b64(c.iv) + ":" + b64(ct)
-        // commit() — синхронная запись на диск (apply() пишет в фоне и может не успеть).
-        check(prefs(ctx).edit().putString(prefKey, value).commit()) { "не удалось записать конфиг" }
+        // commit() writes to disk synchronously (apply() writes in the background and may be too late).
+        check(prefs(ctx).edit().putString(prefKey, value).commit()) { "could not write the config" }
     }
 
-    /** null — значения нет. Бросает исключение, если расшифровать не удалось. */
+    /** null means there is no value. Throws if decryption fails. */
     @Synchronized
     private fun loadEncrypted(ctx: Context, prefKey: String): String? {
         val value = prefs(ctx).getString(prefKey, null) ?: return null
@@ -75,18 +75,18 @@ object ConfigStore {
         val ct = unb64(value.substringAfter(':'))
         val c = Cipher.getInstance(TRANSFORMATION)
         c.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(GCM_TAG_BITS, iv))
-        // GCM проверяет тег: если шифротекст подменён/испорчен — AEADBadTagException.
+        // GCM checks the tag: a replaced or damaged ciphertext gives AEADBadTagException.
         return String(c.doFinal(ct), Charsets.UTF_8)
     }
 
     fun saveProxy(ctx: Context, url: String) = saveEncrypted(ctx, K_PROXY, url)
     fun loadProxy(ctx: Context): String? = loadEncrypted(ctx, K_PROXY)
 
-    /** Ссылка смены IP: в ней токен провайдера, поэтому тоже только зашифрованно. */
+    /** The rotation link holds the provider's token, so it is stored encrypted too. */
     fun saveRotateUrl(ctx: Context, url: String) = saveEncrypted(ctx, K_ROTATE, url)
     fun loadRotateUrl(ctx: Context): String? = loadEncrypted(ctx, K_ROTATE)
 
-    /** false (по умолчанию) — открывать ссылку напрямую; true — через прокси. */
+    /** false (default): open the link directly; true: open it through the proxy. */
     fun isRotateViaProxy(ctx: Context): Boolean = prefs(ctx).getBoolean(K_ROTATE_VIA_PROXY, false)
     fun setRotateViaProxy(ctx: Context, v: Boolean) {
         prefs(ctx).edit().putBoolean(K_ROTATE_VIA_PROXY, v).commit()

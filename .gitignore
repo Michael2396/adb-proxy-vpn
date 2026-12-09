@@ -1,27 +1,27 @@
-# Локальные настройки (путь к SDK) — не коммитить.
+# Local settings (SDK path) - do not commit.
 local.properties
-# Результаты сборки и кэши
+# Build output and caches
 build/
 .gradle/
 .kotlin/
-# Исходники tun2proxy скачивает scripts/build-tun2proxy.sh
+# tun2proxy sources are downloaded by scripts/build-tun2proxy.sh
 third_party/
-# .so пересобирается скриптом scripts/build-tun2proxy.sh
+# The .so is rebuilt by scripts/build-tun2proxy.sh
 app/src/main/jniLibs/
 .idea/
 *.iml
 .DS_Store
-# Журналы тестов (scripts/test-all.sh, scripts/smoke.sh): в именах serial телефона
+# Test logs (scripts/test-all.sh, scripts/smoke.sh): file names contain the phone serial
 test-results/
-# Рабочее состояние oh-my-claudecode
+# oh-my-claudecode working state
 .omc/
-# Локальные настройки Claude Code
+# Claude Code local settings
 .claude/
-# Ключи подписи и готовые APK — не коммитить
+# Signing keys and ready APKs - do not commit
 *.jks
 *.keystore
 *.apk
-# Пути к JDK/SDK/NDK на своей машине: копия env.sh.example
+# JDK/SDK/NDK paths on your own machine: copy of env.sh.example
 env.sh
-# Рабочие заметки разработки (не публикуются)
+# Development working notes (not published)
 PLAN.md

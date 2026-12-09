@@ -4,14 +4,14 @@ import java.net.URI
 import java.net.URISyntaxException
 
 /**
- * Разобранная и проверенная строка прокси:
- *   socks5://user:pass@host:port   или   http://user:pass@host:port
- * Логин и пароль в строке — в URL-кодировке (p%40ss = p@ss).
+ * A parsed and validated proxy URL:
+ *   socks5://user:pass@host:port   or   http://user:pass@host:port
+ * The login and the password in the URL are URL-encoded (p%40ss = p@ss).
  *
- * raw — исходная строка, её как есть получает tun2proxy (он раскодирует сам).
- * user/pass — раскодированные, понадобятся для команды ip (этап 5).
+ * raw is the original string; tun2proxy gets it as is (it decodes it itself).
+ * user/pass are decoded; the IP check uses them.
  *
- * Тексты ошибок НИКОГДА не содержат саму строку: в ней пароль.
+ * Error texts NEVER contain the URL itself: it holds the password.
  */
 class ProxyUrl private constructor(
     val raw: String,
@@ -21,46 +21,61 @@ class ProxyUrl private constructor(
     val user: String,
     val pass: String,
 ) {
-    /** socks5://user:***@host:port — для логов и ответа status. */
+    /** socks5://user:***@host:port, for logs and for answers. */
     val masked: String get() = "$scheme://$user:***@$host:$port"
+
+    /** The host is an IP address already (IPv4, or IPv6 in brackets): nothing to resolve. */
+    val hostIsLiteral: Boolean get() = host.startsWith("[") || IPV4.matches(host)
+
+    /**
+     * The same proxy with the host replaced by its resolved address. The login and the
+     * password are copied in their encoded form, exactly as the operator gave them.
+     */
+    fun withAddress(addr: java.net.InetAddress): ProxyUrl {
+        val ip = addr.hostAddress!!.substringBefore('%') // an IPv6 zone id is not valid in a URL
+        val h = if (addr is java.net.Inet6Address) "[$ip]" else ip
+        val info = URI(raw).rawUserInfo
+        return ProxyUrl("$scheme://$info@$h:$port", scheme, h, port, user, pass)
+    }
 
     companion object {
         private val SCHEMES = setOf("socks5", "http")
+        private val IPV4 = Regex("""\d{1,3}(\.\d{1,3}){3}""")
 
-        /** Бросает IllegalArgumentException с безопасным (без пароля) текстом. */
+        /** Throws IllegalArgumentException with a safe text (no password in it). */
         fun parse(input: String): ProxyUrl {
             val s = input.trim()
-            require(s.isNotEmpty()) { "пустая строка" }
+            require(s.isNotEmpty()) { "empty string" }
             val u = try {
                 URI(s)
             } catch (e: URISyntaxException) {
-                throw IllegalArgumentException("строка не является URL (спецсимволы в логине/пароле нужно URL-кодировать)")
+                throw IllegalArgumentException("not a URL (special characters in the login or password must be URL-encoded)")
             }
 
             val scheme = u.scheme?.lowercase()
-            require(scheme in SCHEMES) { "схема должна быть socks5:// или http://" }
-            // Если хост невалиден (например, '_' в имени), URI кладёт всё в authority, а host = null.
+            require(scheme in SCHEMES) { "the scheme must be socks5:// or http://" }
+            // If the host is invalid (for example '_' in the name), URI puts everything into authority and host is null.
             val host = u.host
-            require(!host.isNullOrEmpty()) { "нет хоста или он некорректен" }
-            require(u.port in 1..65535) { "нет порта или он вне 1..65535" }
-            require(u.rawPath.isNullOrEmpty() || u.rawPath == "/") { "лишний путь после host:port" }
-            require(u.rawQuery == null && u.rawFragment == null) { "лишние ?query или #fragment" }
+            require(!host.isNullOrEmpty()) { "the host is missing or invalid" }
+            require(u.port in 1..65535) { "the port is missing or outside 1..65535" }
+            require(u.rawPath.isNullOrEmpty() || u.rawPath == "/") { "unexpected path after host:port" }
+            require(u.rawQuery == null && u.rawFragment == null) { "unexpected ?query or #fragment" }
 
             val info = u.rawUserInfo
-            require(info != null && info.contains(':')) { "нужны логин и пароль: scheme://user:pass@host:port" }
-            // Делим по первому ':' ДО раскодирования: закодированный %3A в пароле — часть пароля.
+            require(info != null && info.contains(':')) { "a login and a password are required: scheme://user:pass@host:port" }
+            // Split at the first ':' BEFORE decoding: an encoded %3A in the password is part of the password.
             val user = decode(info.substringBefore(':'))
             val pass = decode(info.substringAfter(':'))
-            require(user.isNotEmpty() && pass.isNotEmpty()) { "логин и пароль не должны быть пустыми" }
+            require(user.isNotEmpty() && pass.isNotEmpty()) { "the login and the password must not be empty" }
 
             return ProxyUrl(s, scheme!!, host!!, u.port, user, pass)
         }
 
         /**
-         * Percent-decoding, строго как в tun2proxy (percent_decode + decode_utf8):
-         * %XX -> байт, остальное как есть ('+' — это '+', не пробел), затем байты — в UTF-8.
-         * Невалидный UTF-8 (например, %FF) — ошибка, а не «символ-заменитель»:
-         * иначе мы бы сохранили строку, которую tun2proxy отвергнет.
+         * Percent-decoding, exactly as tun2proxy does it (percent_decode + decode_utf8):
+         * %XX -> a byte, everything else as is ('+' is '+', not a space), then the bytes as UTF-8.
+         * Invalid UTF-8 (for example %FF) is an error, not a replacement character:
+         * otherwise we would save a URL that tun2proxy rejects.
          */
         private fun decode(s: String): String {
             val bytes = java.io.ByteArrayOutputStream()
@@ -69,11 +84,11 @@ class ProxyUrl private constructor(
                 if (s[i] == '%') {
                     val hi = if (i + 1 < s.length) Character.digit(s[i + 1], 16) else -1
                     val lo = if (i + 2 < s.length) Character.digit(s[i + 2], 16) else -1
-                    require(hi >= 0 && lo >= 0) { "неверная URL-кодировка в логине или пароле" }
+                    require(hi >= 0 && lo >= 0) { "invalid URL-encoding in the login or password" }
                     bytes.write(hi * 16 + lo)
                     i += 3
                 } else {
-                    // Кусок до следующего '%' — целиком в UTF-8 (так не рвём суррогатные пары).
+                    // The part up to the next '%' goes to UTF-8 as a whole (this keeps surrogate pairs together).
                     val end = s.indexOf('%', i).let { if (it < 0) s.length else it }
                     bytes.write(s.substring(i, end).toByteArray(Charsets.UTF_8))
                     i = end
@@ -86,7 +101,7 @@ class ProxyUrl private constructor(
                     .decode(java.nio.ByteBuffer.wrap(bytes.toByteArray()))
                     .toString()
             } catch (e: java.nio.charset.CharacterCodingException) {
-                throw IllegalArgumentException("логин или пароль — не валидный UTF-8 после раскодирования")
+                throw IllegalArgumentException("the login or password is not valid UTF-8 after decoding")
             }
         }
     }
