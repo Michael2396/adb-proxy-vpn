@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Adaptive icon (Android 8+, а minSdk = 26 — других вариантов не нужно).
+  Слой 108dp, лаунчер показывает центр ~72dp под своей маской (круг, скруглённый квадрат...).
+  Логотип занимает 76dp в центре: в круглой маске видны антенны и кольцо целиком,
+  а прозрачные углы логотипа закрывает фон того же тёмно-синего цвета.
+-->
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@color/ic_launcher_background" />
+    <foreground android:drawable="@mipmap/ic_launcher_foreground" />
+</adaptive-icon>

@@ -1,0 +1,72 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- Сеть: tun2proxy сам подключается к прокси-серверу. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Foreground service: VPN должен жить, пока приложение не на экране. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <!-- Android 14+: у каждого foreground service есть тип; для VPN-приложений — systemExempted. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SYSTEM_EXEMPTED" />
+    <!-- Android 13+: без этого разрешения уведомление скрыто (сервис всё равно работает). -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Получить BOOT_COMPLETED после перезагрузки. -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <!-- Следить за сменой сети (Wi-Fi <-> мобильная). -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+
+    <application
+        android:allowBackup="false"
+        android:icon="@mipmap/ic_launcher"
+        android:label="ADB Proxy VPN">
+
+        <!--
+          VPN-сервис. permission=BIND_VPN_SERVICE означает: привязаться к сервису
+          может только система, ни одно приложение (и adb shell тоже).
+          intent-filter android.net.VpnService — так система понимает, что это VPN.
+        -->
+        <service
+            android:name=".ProxyVpnService"
+            android:exported="false"
+            android:foregroundServiceType="systemExempted"
+            android:permission="android.permission.BIND_VPN_SERVICE">
+            <intent-filter>
+                <action android:name="android.net.VpnService" />
+            </intent-filter>
+        </service>
+
+        <!--
+          Прозрачная activity: только показывает системный диалог согласия на VPN.
+          VPN она не запускает (включение — только через пульт). exported=true, чтобы её можно было открыть через
+          `adb shell am start` (shell не может запускать неэкспортированные activity).
+        -->
+        <activity
+            android:name=".ConsentActivity"
+            android:exported="true"
+            android:excludeFromRecents="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
+        <!--
+          Пульт управления для adb: content://io.github.michael2396.adbproxyvpn.ctl.
+          exported=true — иначе adb shell не сможет вызвать call().
+          Защита — в коде: ControlProvider пускает только uid 2000 (shell) и 0 (root).
+        -->
+        <provider
+            android:name=".ControlProvider"
+            android:authorities="io.github.michael2396.adbproxyvpn.ctl"
+            android:exported="true" />
+
+        <!--
+          Поднимает VPN после перезагрузки и после обновления APK.
+          exported=true нужен, чтобы получать системные broadcast'ы; подделать их нельзя:
+          BOOT_COMPLETED и MY_PACKAGE_REPLACED — защищённые, их отправляет только система.
+        -->
+        <receiver
+            android:name=".BootReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
+    </application>
+</manifest>
