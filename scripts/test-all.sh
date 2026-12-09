@@ -11,7 +11,7 @@
 #
 # ВНИМАНИЕ: тест стирает сохранённую прокси (remove), очищает logcat, выключает Wi-Fi и
 # включает режим полёта на несколько секунд. Только для тестового телефона.
-# Длительность — около 6 минут. Журнал — test-results/test-all-<SERIAL>-<время>.log.
+# Длительность — около 7 минут. Журнал — test-results/test-all-<SERIAL>-<время>.log.
 #
 # Секреты. Пароль стенда и случайный токен ссылки никогда не печатаются: всё, что
 # выводится, проходит через redact().
@@ -124,6 +124,19 @@ outside_ip_literal() {
   "${A[@]}" shell "(printf 'GET / HTTP/1.0\r\nHost: api.ipify.org\r\n\r\n'; sleep 3) | nc -4 -w 5 $IPIFY_IP 80 2>/dev/null | tail -1" \
     2>/dev/null | tr -d '\r\n' | grep -Eo '^[0-9a-fA-F.:]+$' || true
 }
+
+# IPv6: «отпечаток» ответа на HTTP-запрос по IPv6-АДРЕСУ (без DNS): первая строка, Location
+# и последняя строка ответа. Без VPN это ответ прямого пути: IPv6-адрес телефона от сервиса
+# или страница оператора (например, перенаправление при нулевом балансе). Если при включённом
+# VPN отпечаток ТОТ ЖЕ — запрос ушёл напрямую, мимо туннеля. Пусто — ответа нет.
+IPV6_ADDR=$(python3 -I -c 'import socket; print(socket.getaddrinfo("icanhazip.com", 80, socket.AF_INET6)[0][4][0])' 2>/dev/null)
+outside_v6() {
+  [[ -n "$IPV6_ADDR" ]] || return 0
+  "${A[@]}" shell "(printf 'GET / HTTP/1.0\r\nHost: icanhazip.com\r\n\r\n'; sleep 3) | nc -6 -w 6 $IPV6_ADDR 80 2>/dev/null" \
+    2>/dev/null | tr -d '\r' | awk 'NR==1{a=$0} /^Location:/{l=$0} NF{z=$0} END{if (a!="") print a "|" l "|" z}' | shasum | cut -c1-12 \
+    | grep -v '^da39a3ee5e6b$' || true      # da39… — хеш пустой строки: ответа не было
+}
+v6_route_dev() { "${A[@]}" shell "ip -6 route get $IPV6_ADDR uid 2000 2>/dev/null | head -1" | tr -d '\r' | grep -oE 'dev [a-z_0-9]+' | cut -d' ' -f2; }
 
 # tun_state -> yes | no | err. Сбой adb — это err, а не «tun0 нет» (иначе ложный PASS).
 tun_state() {
@@ -294,6 +307,36 @@ n2=$(log_count "перепроверим прокси")
 (( n2 > n1 )); expect_true "режим полёта: сервис заметил смену сети" "строк стало больше ($n1 -> $n2)" $?
 check "режим полёта on/off -> CONNECTED" "$j" state=CONNECTED
 [[ "$(outside_ip)" == "$PROXY_IP" ]]; expect_true "режим полёта: туннель работает" "IP через tun = IP прокси" $?
+
+# ---------- 5б. IPv6 на мобильной сети ----------
+section "5б. IPv6 не уходит мимо туннеля (мобильная сеть; без IPv6 у оператора — SKIP)"
+"${A[@]}" shell svc wifi disable; sleep 10
+ctl stop >/dev/null
+V6_DIRECT=$(outside_v6)
+if [[ -z "$V6_DIRECT" ]]; then
+  print "  SKIP  без VPN по IPv6 никто не отвечает (нет мобильной сети или IPv6 в ней) — проверять нечем"
+  j=$(ctl start); check "start (после SKIP)" "$j" ok=true state=CONNECTED
+else
+  pass "контроль: без VPN запрос по IPv6-адресу получает ответ напрямую (отпечаток $V6_DIRECT)"
+  [[ "$(v6_route_dev)" != tun0 ]]; expect_true "контроль: без VPN IPv6-маршрут не в tun0" "не tun0" $?
+  j=$(ctl start); check "start на мобильной сети -> CONNECTED" "$j" ok=true state=CONNECTED
+  M=$(outside_v6)
+  [[ "$M" != "$V6_DIRECT" ]]; expect_true "VPN включён: ответа прямого пути по IPv6 нет" "отпечаток не $V6_DIRECT, получили '${M:-<нет ответа>}'" $?
+  [[ "$(v6_route_dev)" == tun0 ]]; expect_true "VPN включён: IPv6-маршрут ведёт в tun0" "dev tun0" $?
+  # Kill switch: движок лежит (несуществующий хост прокси).
+  c0=$(log_count "перезапуск через")
+  ctl set 'socks5://u:p@no-such-host.invalid:1080' > /dev/null &
+  SET_PID=$!
+  t0=$SECONDS
+  while (( $(log_count "перезапуск через") <= c0 && SECONDS - t0 < 40 )); do sleep 1; done
+  M=$(outside_v6)
+  [[ -z "$M" ]]; expect_true "движок лежит: по IPv6 нет никакого ответа (kill switch)" "пусто, получили '$M'" $?
+  [[ "$(v6_route_dev)" == tun0 ]]; expect_true "движок лежит: IPv6-маршрут по-прежнему в tun0" "dev tun0" $?
+  wait $SET_PID
+  j=$(ctl set "$PROXY_OK"); check "set рабочей прокси обратно -> CONNECTED" "$j" ok=true state=CONNECTED
+fi
+wifi_on; sleep 8
+j=$(wait_state CONNECTED 40); check "Wi-Fi включён обратно -> CONNECTED" "$j" state=CONNECTED
 
 # ---------- 6. remove из CONNECTED ----------
 section "6. remove из CONNECTED -> у телефона снова прямая сеть"

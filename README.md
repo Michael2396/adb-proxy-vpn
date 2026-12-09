@@ -266,8 +266,8 @@ The kill switch lives inside the app's process. It is **not** Android's system-l
 - A start fails before the engine can run: the saved proxy cannot be decrypted, the stored
   URL is invalid, or `establish()` throws. The state is `ERROR` and the tun is closed.
 - After a reboot, until `BOOT_COMPLETED` brings the VPN back (about 17 s on the test phone).
-- IPv6 is routed into the tun (`::/0`), but the tests only check IPv4. The test network had no
-  working IPv6.
+- IPv6: only TCP from the shell uid was tested (see [Status](#status)). UDP and ICMP over
+  IPv6 were not.
 
 Android's own "Always-on VPN" with "Block connections without VPN" (Settings → Network → VPN)
 closes these gaps at the system level. It was **not tested** with this app, and it may also
@@ -370,7 +370,7 @@ Everything here was observed on one phone: a ZTE Z2467 with Android 15 (API 35).
 
 | Script | What it checks | Time |
 |---|---|---|
-| `scripts/test-all.sh <SERIAL>` | Every scenario (91 checks): validation, start/stop/remove, `ip`, the tunnel IP, rotation (with a local mock), network changes, damaged ciphertext, backoff and kill switch, a hung engine, a foreign uid, no password or token in logcat. It brings up its own rig (microsocks, mock server, `adb reverse`) and removes it afterwards. **It wipes the saved proxy, clears logcat and toggles Wi-Fi and airplane mode.** It refuses to run unless the phone has a **debug** build, and it asks you to type the serial (or set `TEST_PHONE=1`). | ~6 min |
+| `scripts/test-all.sh <SERIAL>` | Every scenario (100 checks): validation, start/stop/remove, `ip`, the tunnel IP, rotation (with a local mock), network changes, an IPv6 leak check on the mobile network (skipped if the SIM has no IPv6), damaged ciphertext, backoff and kill switch, a hung engine, a foreign uid, no password or token in logcat. It brings up its own rig (microsocks, mock server, `adb reverse`) and removes it afterwards. **It wipes the saved proxy, clears logcat and toggles Wi-Fi and airplane mode.** It refuses to run unless the phone has a **debug** build, and it asks you to type the serial (or set `TEST_PHONE=1`). | ~7 min |
 | `scripts/smoke.sh <SERIAL> [-]` | For a working phone; changes no settings. Checks: `status`, the `ip` result equals the tunnel IP, no clear-text proxy password in logcat. Pass the proxy URL on stdin (`-`) for an exact password search; the search runs on the computer. | ~10 s |
 | `scripts/test-foreign-uid.sh <SERIAL>` | Installs the `uidtest` app (its own uid) and calls every provider entry point from it. Expects a `SecurityException` from all of them except `getType`, and no change in state. | ~10 s |
 | `scripts/check-release-no-hooks.sh` | The release APK contains no test hook (`debug-hang` exists only in `app/src/debug`). | 1 s |
@@ -382,12 +382,19 @@ Logs go to `test-results/`. The scripts were run only against Android 15; they u
 
 Version 0.1. One developer, one test phone (ZTE Z2467, Android 15).
 
-**Verified on the phone** (by `scripts/test-all.sh`, 91 checks, all passing):
+**Verified on the phone** (by `scripts/test-all.sh`, 100 checks, all passing):
 
 - `set`, `start`, `stop`, `remove`, `status`, `ip`, with valid and invalid input.
 - The tunnel carries the traffic of other apps, and the exit IP equals the proxy's IP.
 - Kill switch during backoff and in `ERROR` (by name and by IP address, IPv4).
 - Wi-Fi off/on and airplane mode on/off.
+- **IPv6 does not go around the tunnel** (TCP, on LTE with a global IPv6 address). Without the
+  VPN an HTTP request to an IPv6 address gets the direct-path answer. With the VPN on, that
+  answer never arrives, neither with a working proxy nor while the engine is down, and
+  `ip -6 route get` points to `tun0`. The policy rules send every uid except the app's own
+  into the tun. Two caveats: the SIM had a zero balance, so the "direct-path answer" was the
+  operator's redirect page, not a real site; and the test proxy has no IPv6, so IPv6 traffic
+  *through* the proxy was not seen working.
 - `rotate-url`, `rotate-mode` and `rotate` against a **local mock** of the provider link:
   missing link, invalid link, HTTP 500 with the token cut out, HTTP 200 with an unchanged IP,
   and the link opened through the proxy.
@@ -403,8 +410,9 @@ Version 0.1. One developer, one test phone (ZTE Z2467, Android 15).
   USB (`adb reverse`), so it stays reachable when the phone's network changes.
 - **`onRevoke`** (turning the VPN off in Settings) was not run on the phone.
 - **A real engine hang.** Only the simulated one.
-- **IPv6**, HTTP proxies (`http://`) on a real server, Android versions other than 15, and
-  phones other than this ZTE.
+- **IPv6 through a proxy that supports it**, and UDP/ICMP over IPv6.
+- HTTP proxies (`http://`) on a real server, Android versions other than 15, and phones other
+  than this ZTE.
 
 ## Limitations
 
