@@ -125,7 +125,7 @@ adb -s <SERIAL> shell content call --uri content://io.github.michael2396.adbprox
 | `set` | proxy URL | Validates the URL, saves it encrypted, (re)starts the tunnel. Waits for the result (up to ~30 s). |
 | `start` | — | Starts the tunnel with the saved proxy. Sets `enabled=true`. |
 | `stop` | — | Stops the tunnel and closes the tun interface. Sets `enabled=false`. |
-| `remove` | — | `stop`, then deletes the proxy, the rotation link and the last IP. The phone gets direct internet back. |
+| `remove` | — | `stop`, then deletes the proxy, the rotation link and the last IP. The phone gets direct internet back (unless [Always-on lockdown](#system-level-kill-switch-always-on-vpn-with-lockdown) is on). |
 | `ip` | — | Fresh check of the exit IP through the proxy (`https://api.ipify.org`, fallback `https://ifconfig.me/ip`). |
 | `rotate-url` | http(s) URL | Saves the provider's "change IP" link (encrypted). |
 | `rotate-mode` | `direct` \| `proxy` | How to open that link: directly (default) or through the proxy. |
@@ -288,7 +288,9 @@ sends a plain HTTP request with the built-in toybox `nc`.
 - **Kill switch.** The tun interface stays open while the VPN service runs, also between
   engine restarts. While the engine is down, packets are dropped instead of going out directly.
   `stop`, `remove` and a revoke by the system close the tun and give the phone direct internet
-  back.
+  back. (Here and below, "direct internet back" assumes that
+  [Always-on lockdown](#system-level-kill-switch-always-on-vpn-with-lockdown) is off: with it
+  on, the system blocks the network whenever the tun is closed.)
 - **Hung engine.** If tun2proxy does not exit within 5 s after it is told to stop, it still
   holds the tun descriptor, and only the end of the process can close it.
   - On `stop` or `remove` the app ends its own process 1.5 s after answering. The tun
@@ -334,9 +336,48 @@ The kill switch lives inside the app's process. It is **not** Android's system-l
 - IPv6: only TCP from the shell uid was tested (see [Status](#status)). UDP and ICMP over
   IPv6 were not.
 
-Android's own "Always-on VPN" with "Block connections without VPN" (Settings → Network → VPN)
-closes these gaps at the system level. It was **not tested** with this app, and it may also
-block the app's own connection to the proxy, because the app excludes itself from the VPN.
+### System-level kill switch: Always-on VPN with lockdown
+
+Android's own "Always-on VPN" with "Block connections without VPN" is meant to close the first
+gap at the system level: while it is on, the system refuses the network to every app except
+this one whenever the tunnel is down. On the test phone this held for the two cases tried, a
+killed process and a force-stop, as seen from the shell uid. It can be switched on over adb,
+without the Settings screen:
+
+```sh
+adb shell settings put secure always_on_vpn_app io.github.michael2396.adbproxyvpn
+adb shell settings put secure always_on_vpn_lockdown 1
+adb reboot        # on the test phone nothing changed before the reboot
+```
+
+and switched off the same way (again with a reboot; until then the block stays):
+
+```sh
+adb shell settings delete secure always_on_vpn_app
+adb shell settings delete secure always_on_vpn_lockdown
+adb reboot
+```
+
+Seen on the test phone (ZTE, Android 15, no device owner, proxy reached through `adb reverse`):
+
+- After the reboot the system reports `lockdown=true alwaysOn=true` and starts the service
+  itself, about 2 s before `BOOT_COMPLETED`. With `enabled=true` the VPN came back to
+  `CONNECTED`.
+- The app's own uid is exempt from the block: a request sent under the app's uid went out
+  directly, so tun2proxy can reach the proxy.
+- `kill -9` of the app's process and `am force-stop`: the tun disappears and a request from the
+  shell fails with `Permission denied`: nothing leaked from the shell. The system did **not** start the VPN
+  again within 25 s: the phone stays without network until `start`.
+- `stop` no longer gives the direct network back: after `stop` a request from the shell failed
+  with `Permission denied`. With lockdown on, a closed tun means no network at all, so the
+  same is to be expected after `remove`, a revoke and a failed `start` (not tried).
+
+Not tested under lockdown: `install -r`, a crash and a low-memory kill; apps other than the
+shell; a proxy outside the phone (the rig's proxy is on loopback); IPv6 and UDP; a second user
+or work profile; a boot with `enabled=false` (the system starts the service, the app stops it
+again, and the phone should then have no network); whether a system update or a vendor
+"cleaner" resets the two settings. `scripts/test-all.sh` and `scripts/live-check.sh --full`
+expect the direct network when the VPN is off, so they do not pass with lockdown on.
 
 ## Calling from Node.js
 
