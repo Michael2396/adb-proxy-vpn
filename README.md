@@ -142,6 +142,7 @@ Every command returns one JSON object:
 
 ```json
 {"ok":true,"state":"CONNECTED","ip":"203.0.113.7","code":null,"error":null,
+ "state_code":null,"state_error":null,
  "ip_at":"2026-12-09T12:56:11.279Z","ip_ms":344,"enabled":true,
  "proxy":"socks5://farm:***@127.0.0.1:1080","rotate_url":null,"rotate_mode":"direct"}
 ```
@@ -151,14 +152,17 @@ Every command returns one JSON object:
 | `ok` | Whether the command succeeded. |
 | `state` | `STOPPED`, `CONNECTING`, `CONNECTED` (exit IP confirmed through the proxy), `ERROR`, `REVOKED` (the system or the user turned the VPN off), `NO_CONSENT`. |
 | `ip`, `ip_at`, `ip_ms` | Last successful IP check, when it ran, and how long the request took. |
-| `code` | A stable error code (see [Error codes](#error-codes)), or `null`. **Scripts should match on this field.** |
+| `code` | Why **this command** failed: a stable error code (see [Error codes](#error-codes)). Always `null` when `ok` is `true`. **Scripts should match on this field.** |
 | `error` | The same error as English text for people, or `null`. The wording may change between versions. |
+| `state_code`, `state_error` | Why the **state** is what it is (`ERROR`, `REVOKED`, `NO_CONSENT`, or `CONNECTING` between restart attempts), with the same codes and texts. `null` when the state needs no explanation. Present in every answer, whatever the command and its result. |
 | `enabled` | The operator wants the VPN on. Used after a reboot. |
 | `proxy`, `rotate_url` | Masked: the password and the link's path and query are replaced with `***`. |
 
-`code` and `error` are always both set or both `null`. An answer with `ok:false` always has a
-`code`. An answer with `ok:true` can have one too: `status` always succeeds, and it shows the
-code of the current state (for example `ENGINE_CRASHED` while the state is `ERROR`).
+`code` and `error` are always both set or both `null`, and so are `state_code` and
+`state_error`. An answer with `ok:false` always has a `code`; an answer with `ok:true` never
+has one. `status` always succeeds, so read the reason for an `ERROR` state from `state_code`
+(for example `ENGINE_CRASHED`). In the table below, "state" in the second column means the
+code can appear in `state_code`.
 
 ### Error codes
 
@@ -177,8 +181,8 @@ code of the current state (for example `ENGINE_CRASHED` while the state is `ERRO
 | `ESTABLISH_FAILED` | state | `VpnService.Builder.establish()` threw. The tun is closed. |
 | `NOT_CONNECTED` | `set`, `start` | The command waited about 30 s and the tunnel has no verdict yet. Poll `status`. (If the wait ends during a restart pause, the code is `ENGINE_RESTARTING` instead.) |
 | `NOT_STOPPED` | `remove` | The settings are deleted, but the tunnel did not stop in time. Poll `status`. |
-| `ENGINE_RESTARTING` | state | An attempt failed (the engine exited, or the proxy host name did not resolve) and will be repeated (state `CONNECTING`); `error` has the reason, the delay and the attempt number. |
-| `ENGINE_CRASHED` | state | The first attempt and 5 restarts in a row failed (state `ERROR`); `error` has the last reason. It waits for a network change or `start`. |
+| `ENGINE_RESTARTING` | state | An attempt failed (the engine exited, or the proxy host name did not resolve) and will be repeated (state `CONNECTING`); `state_error` has the reason, the delay and the attempt number. |
+| `ENGINE_CRASHED` | state | The first attempt and 5 restarts in a row failed (state `ERROR`); `state_error` has the last reason. It waits for a network change or `start`. |
 | `ENGINE_HUNG` | `set`, `start`, state | The engine did not stop. Traffic is blocked. Run `stop`, then `start`. |
 | `PROCESS_EXITING` | `set`, `start`, state | The app's process is ending after an engine hang. Nothing was changed; repeat the command 3 s later. |
 | `VPN_REVOKED` | state | The system or the user turned the VPN off (state `REVOKED`). |
@@ -193,8 +197,8 @@ code of the current state (for example `ENGINE_CRASHED` while the state is `ERRO
 | `IP_UNCHANGED` | `rotate` | The exit IP was still the same after 60 s. |
 | `INTERNAL_ERROR` | any | An unexpected exception; `error` has its type, logcat has more. |
 
-"state" in the second column means: the code is stored with the tunnel state, so `status` (and
-any other command that reports no error of its own) shows it until the state changes.
+"state" in the second column means: the code is stored with the tunnel state, and every answer
+shows it in `state_code` (with the text in `state_error`) until the state changes.
 `set` and `start` wait for the result of their start attempt. If it fails, they return the
 code of the resulting state, so **any code marked "state" can also come from `set` and
 `start`**. For example, `set` with a wrong password answers `PROXY_AUTH_FAILED`.
@@ -230,7 +234,7 @@ $ ... --method start
 
 # The proxy host does not resolve: 5 restarts with backoff, then ERROR. The kill switch stays on.
 $ ... --method status
-{"ok":true,"state":"ERROR",...,"code":"ENGINE_CRASHED","error":"5 restart attempts in a row failed (last: the proxy host did not resolve (UnknownHostException)): waiting for a network change or a start command",...}
+{"ok":true,"state":"ERROR",...,"code":null,"error":null,"state_code":"ENGINE_CRASHED","state_error":"5 restart attempts in a row failed (last: the proxy host did not resolve (UnknownHostException)): waiting for a network change or a start command",...}
 ```
 
 ### IP rotation
@@ -485,7 +489,7 @@ Everything here was observed on one phone: a ZTE Z2467 with Android 15 (API 35).
 
 | Script | What it checks | Time |
 |---|---|---|
-| `scripts/test-all.sh <SERIAL>` | Every scenario (131 checks): validation, start/stop/remove, `ip`, the tunnel IP, rotation (with a local mock), network changes, an IPv6 leak check on the mobile network (skipped if the SIM has no IPv6), damaged ciphertext, backoff and kill switch, a hung engine, a foreign uid, no password or token in logcat. It brings up its own rig (microsocks, mock server, `adb reverse`) and removes it afterwards. **It wipes the saved proxy, clears logcat and toggles Wi-Fi and airplane mode.** It refuses to run unless the phone has a **debug** build, and it asks you to type the serial (or set `TEST_PHONE=1`). | ~7 min |
+| `scripts/test-all.sh <SERIAL>` | Every scenario (132 checks): validation, start/stop/remove, `ip`, the tunnel IP, rotation (with a local mock), network changes, an IPv6 leak check on the mobile network (skipped if the SIM has no IPv6), damaged ciphertext, backoff and kill switch, a hung engine, a foreign uid, no password or token in logcat. It brings up its own rig (microsocks, mock server, `adb reverse`) and removes it afterwards. **It wipes the saved proxy, clears logcat and toggles Wi-Fi and airplane mode.** It refuses to run unless the phone has a **debug** build, and it asks you to type the serial (or set `TEST_PHONE=1`). | ~7 min |
 | `scripts/smoke.sh <SERIAL> [-]` | For a working phone; changes no settings. Checks: `status`, the `ip` result equals the tunnel IP, no clear-text proxy password in logcat. Pass the proxy URL on stdin (`-`) for an exact password search; the search runs on the computer. | ~10 s |
 | `scripts/test-foreign-uid.sh <SERIAL>` | Installs the `uidtest` app (its own uid) and calls every provider entry point from it. Expects a `SecurityException` from all of them except `getType`, and no change in state. | ~10 s |
 | `scripts/live-check.sh [--full] <SERIAL> [apk]` | A **real** proxy on one phone: installs the build with `install -r` (debug by default, never uninstalls), then `set`, `ip`, `rotate` until `changed:true`. With `--full` also a reboot (the VPN must come back), then you turn the VPN off in Settings and it expects `REVOKED`. The proxy and the rotation link are typed without echo or piped in (or `PROXY_URL` / `ROTATE_URL`), never arguments. | 2–5 min, `--full` +3 min |
@@ -499,7 +503,7 @@ Logs go to `test-results/` (the test log and the app's own log lines for the run
 
 Version 0.1. One developer, one test phone (ZTE Z2467, Android 15).
 
-**Verified on the phone** (by `scripts/test-all.sh`, 131 checks, all passing):
+**Verified on the phone** (by `scripts/test-all.sh`, 132 checks, all passing):
 
 - `set`, `start`, `stop`, `remove`, `status`, `ip`, with valid and invalid input.
 - The tunnel carries the traffic of other apps, and the exit IP equals the proxy's IP.

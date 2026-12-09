@@ -259,7 +259,7 @@ j=$(ctl set "$PROXY_OK")
 check "set a valid URL -> CONNECTED, password masked, no code" "$j" ok=true state=CONNECTED enabled=true code=null error=null \
   "proxy=socks5://farm:***@127.0.0.1:1080" "proxy!~$PW_ENC"
 PROXY_IP=$(jf "$j" ip)
-j=$(ctl status); check "status -> CONNECTED, ip is present" "$j" ok=true state=CONNECTED code=null "ip~."
+j=$(ctl status); check "status -> CONNECTED, ip is present" "$j" ok=true state=CONNECTED code=null state_code=null "ip~."
 j=$(ctl ip);     check "ip -> ok, the IP through the proxy" "$j" ok=true state=CONNECTED code=null "ip=$PROXY_IP"
 TIP=$(outside_ip)
 [[ -n "$TIP" && "$TIP" == "$PROXY_IP" ]]
@@ -292,7 +292,7 @@ else
   ctl set "socks5://farm:$PW_ENC@localhost:1080" > /dev/null &
   SET_PID=$!
   sleep 3
-  j=$(ctl status); check "slow lookup: CONNECTING, tun0 is already open" "$j" state=CONNECTING code=null
+  j=$(ctl status); check "slow lookup: CONNECTING, tun0 is already open" "$j" state=CONNECTING code=null state_code=null
   expect_tun yes "slow lookup: tun0 is open (kill switch)"
   t0=$(date +%s)
   j=$(ctl stop); check "stop during the lookup -> STOPPED, not ENGINE_HUNG" "$j" ok=true state=STOPPED code=null
@@ -441,7 +441,7 @@ if [[ "$(jf "$j" ok)" != true ]]; then
   fail "debug-corrupt-proxy is available" "a debug build is needed | answer: $j"
 else
   j=$(wait_state ERROR 20)
-  check "state: ERROR, PROXY_CORRUPT, still enabled" "$j" state=ERROR code=PROXY_CORRUPT enabled=true "error~traffic is blocked"
+  check "state: ERROR, PROXY_CORRUPT, still enabled" "$j" ok=true code=null error=null state=ERROR state_code=PROXY_CORRUPT enabled=true "state_error~traffic is blocked"
   expect_tun yes "tun0 stays open (kill switch)"
   TIP=$(outside_ip_literal)
   [[ -z "$TIP" ]]; expect_true "a request by IP address does not get through (no direct network)" "empty, got '$TIP'" $?
@@ -451,7 +451,7 @@ else
   through_proxy_ip=$(outside_ip)
   [[ -n "$through_proxy_ip" ]]; expect_true "after set the phone has network again" "an IP, got none" $?
   ctl debug-corrupt-proxy >/dev/null
-  j=$(wait_state ERROR 20); check "damaged again -> ERROR, PROXY_CORRUPT" "$j" state=ERROR code=PROXY_CORRUPT enabled=true
+  j=$(wait_state ERROR 20); check "damaged again -> ERROR, PROXY_CORRUPT" "$j" state=ERROR state_code=PROXY_CORRUPT enabled=true
   j=$(ctl stop); check "stop gives the direct network back" "$j" ok=true state=STOPPED enabled=false
   sleep 2
   expect_tun no "no tun0 after stop"
@@ -469,14 +469,14 @@ b0=$(backoff_lines | wc -l)
 ctl set 'socks5://u:p@no-such-host.invalid:1080' > "$TMP/set-bad.json" &   # set waits up to 30 s
 SET_PID=$!
 # ENGINE_RESTARTING is visible in status only in the pause between attempts (while the next
-# attempt is running, code=null; the lookup of the host name may take several seconds).
+# attempt is running, state_code=null; the lookup of the host name may take several seconds).
 # So we poll status until we catch a pause (up to 40 s).
 t0=$SECONDS; j=""
 while (( SECONDS - t0 < 40 )); do
   j=$(ctl status)
-  [[ "$(jf "$j" code)" == ENGINE_RESTARTING ]] && break
+  [[ "$(jf "$j" state_code)" == ENGINE_RESTARTING ]] && break
 done
-check "backoff in progress: status shows CONNECTING and ENGINE_RESTARTING" "$j" state=CONNECTING code=ENGINE_RESTARTING "error~restart in" "error~/5"
+check "backoff in progress: status shows CONNECTING and ENGINE_RESTARTING" "$j" ok=true code=null state=CONNECTING state_code=ENGINE_RESTARTING "state_error~restart in" "state_error~/5"
 cm=$(log_count "code=ENGINE_RESTARTING")
 (( cm > c0 )); expect_true "backoff in progress: the log already has restarts" "more than $c0, got $cm" $?
 expect_tun yes "tun0 is open during backoff (kill switch)"
@@ -487,7 +487,10 @@ TIP=$(outside_ip_literal)
 wait $SET_PID
 j=$(<"$TMP/set-bad.json"); check "set to an unreachable host -> ok=false with a code" "$j" ok=false "code!~null" "error!~null"
 j=$(wait_state ERROR 60)
-check "after 5 attempts -> ERROR" "$j" state=ERROR code=ENGINE_CRASHED "error~5 restart attempts in a row failed"
+check "after 5 attempts -> ERROR" "$j" state=ERROR state_code=ENGINE_CRASHED "state_error~5 restart attempts in a row failed"
+# code and error belong to the command, state_code and state_error to the state.
+j=$(ctl rotate-mode direct)
+check "a command that succeeds in ERROR has no code of its own" "$j" ok=true code=null error=null state=ERROR state_code=ENGINE_CRASHED
 # Restarts before the FIRST ENGINE_CRASHED of this section. A network change in ERROR starts a
 # new series of 5 by design, so on a phone whose network flaps the total can be 10, 15, ...
 n5=$(backoff_lines | tail -n +$((b0 + 1)) | awk '/code=ENGINE_CRASHED/ { print n + 0; f = 1; exit } { n++ } END { if (!f) print "no ENGINE_CRASHED" }')

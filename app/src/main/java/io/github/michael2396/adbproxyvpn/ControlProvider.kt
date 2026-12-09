@@ -355,8 +355,11 @@ class ControlProvider : ContentProvider() {
 
     /**
      * {"ok":true,"state":"CONNECTED","ip":"1.2.3.4","code":null,"error":null, ...}
-     * code/error: the ones given by the command; if it gives none, the ones of the current
-     * state (so `status` shows why the state is ERROR). They are always both set or both null.
+     * code/error describe THIS command: null when ok is true; when ok is false, the ones given
+     * by the command or, if it gives none, the ones of the current state. They are always both
+     * set or both null.
+     * state_code/state_error describe the STATE, whatever the command and its result: why the
+     * state is ERROR, REVOKED or NO_CONSENT (so `status`, which always succeeds, shows it).
      * ip/ip_at/ip_ms: the last successful check (no new request).
      * proxy and rotate_url: only masked.
      */
@@ -368,8 +371,8 @@ class ControlProvider : ContentProvider() {
         extra: JSONObject.() -> Unit = {},
     ): String {
         val snap = VpnState.current
-        val outCode = code ?: snap.code
-        val outError = if (code != null) error else snap.error
+        val outCode = if (ok) null else code ?: snap.code
+        val outError = if (ok) null else if (code != null) error else snap.error
         val proxyMasked = proxyOrNull(ctx)?.masked
         val rotateMasked = runCatching { ConfigStore.loadRotateUrl(ctx) }.getOrNull()?.let { Redact.maskUrl(it) }
         return JSONObject()
@@ -378,6 +381,8 @@ class ControlProvider : ContentProvider() {
             .put("ip", snap.ip ?: JSONObject.NULL)
             .put("code", outCode?.name ?: JSONObject.NULL)
             .put("error", outError ?: JSONObject.NULL)
+            .put("state_code", snap.code?.name ?: JSONObject.NULL)
+            .put("state_error", snap.error ?: JSONObject.NULL)
             .put("ip_at", if (snap.ipAt > 0) Instant.ofEpochMilli(snap.ipAt).toString() else JSONObject.NULL)
             .put("ip_ms", if (snap.ipAt > 0) snap.ipMs else JSONObject.NULL)
             .put("enabled", ConfigStore.isEnabled(ctx))

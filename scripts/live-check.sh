@@ -368,7 +368,7 @@ expect_true "the phone rebooted" "a new boot with sys.boot_completed=1 within 4 
 if (( booted != 0 )); then summary; exit 1; fi
 print "  If the phone has a lock screen, unlock it now: Android starts apps only after the first unlock."
 j=$(wait_state CONNECTED 180)
-check "status after boot: CONNECTED, enabled" "$j" ok=true state=CONNECTED enabled=true code=null "proxy~:***@"
+check "status after boot: CONNECTED, enabled" "$j" ok=true state=CONNECTED enabled=true code=null state_code=null "proxy~:***@"
 expect_tun yes "tun0 is up after boot"
 through_proxy "after boot ordinary apps go out through the proxy"
 
@@ -380,7 +380,7 @@ ask "  Press Enter when it is off: " >/dev/null
 
 section "7. status REVOKED"
 j=$(wait_state REVOKED 20)
-check "status -> REVOKED, enabled=false" "$j" ok=true state=REVOKED code=VPN_REVOKED enabled=false
+check "status -> REVOKED, enabled=false" "$j" ok=true state=REVOKED code=null state_code=VPN_REVOKED enabled=false
 expect_tun no "no tun0"
 TIP=$(outside_ip)
 [[ -n "$TIP" ]]; expect_true "the phone has direct internet again" "ipify answers" $?
