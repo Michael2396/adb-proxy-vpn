@@ -12,7 +12,7 @@ import android.util.Log
  * a run() that did not return after stop(): the thread is alive and still "holds" the tun fd.
  * Needed for the test: start -> debug-hang -> remove -> the tun must disappear (the process exits).
  *
- * The debug-slow-resolve command makes the next lookup of the proxy host name take 20 s, like
+ * The debug-slow-resolve command makes the next lookup of the proxy host name take 12 s, like
  * a slow DNS on a mobile network. Needed for the test: stop and set during the lookup must
  * work at once and must not end in "the engine hung".
  */
@@ -29,7 +29,7 @@ object DebugHooks {
         }
         "debug-slow-resolve" -> {
             slowArmed = true
-            Log.w(ProxyVpnService.TAG, "debug-slow-resolve: the next lookup of the proxy host will take 20 s")
+            Log.w(ProxyVpnService.TAG, "debug-slow-resolve: the next lookup of the proxy host will take 12 s")
             """{"ok":true,"code":null,"debug":"slow resolve armed"}"""
         }
         else -> null
@@ -39,8 +39,8 @@ object DebugHooks {
     fun beforeResolve() {
         if (!slowArmed) return
         slowArmed = false
-        Log.w(ProxyVpnService.TAG, "debug-slow-resolve: the lookup sleeps 20 s (simulated)")
-        try { Thread.sleep(20_000) } catch (_: InterruptedException) { }
+        Log.w(ProxyVpnService.TAG, "debug-slow-resolve: the lookup sleeps 12 s (simulated)")
+        try { Thread.sleep(12_000) } catch (_: InterruptedException) { }
     }
 
     /** Called on the engine thread right after run() returns. */

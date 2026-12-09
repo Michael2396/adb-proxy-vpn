@@ -38,8 +38,26 @@ status() {
 
 print "== Foreign uid -> SecurityException ($SERIAL)"
 before=$(status)
+# Play Protect may open a dialog on the phone ("scan this app?") for an app it has not seen,
+# and `adb install` then waits for an answer for as long as the dialog is open (seen on the
+# test ZTE: a 5-minute hang, or a failure with an empty message). This script does not touch
+# the phone's verification settings: answer the dialog on the phone and run the test again.
 # Keep adb's output: the reason for a failed install is printed on stdout.
-inst=$("${A[@]}" install -r "$APK" 2>&1) && [[ "$inst" == *Success* ]] || { print -r -- "could not install $APK: $inst"; exit 2; }
+# A limit of 30 s: a dialog on the phone must not hang the whole test.
+INST_OUT=$(mktemp)
+"${A[@]}" install -r "$APK" > "$INST_OUT" 2>&1 &
+INST_PID=$!
+( sleep 30; kill $INST_PID 2>/dev/null ) >/dev/null 2>&1 &   # no stdout: a leftover sleep must not hold the pipe
+WATCH_PID=$!
+wait $INST_PID; inst_rc=$?
+kill $WATCH_PID 2>/dev/null
+inst=$(<"$INST_OUT"); rm -f "$INST_OUT"
+if (( inst_rc != 0 )) || [[ "$inst" != *Success* ]]; then
+  print -r -- "could not install $APK (exit $inst_rc): ${inst:-no output}"
+  print "if the phone shows a Play Protect dialog, answer it and run the test again; to switch off the check"
+  print "of apps installed over adb (your decision): adb -s $SERIAL shell settings put global verifier_verify_adb_installs 0"
+  exit 2
+fi
 trap '"${A[@]}" uninstall '$TPKG' >/dev/null 2>&1' EXIT
 
 out=$("${A[@]}" shell am instrument -w "$TPKG/.ForeignCaller" | tr -d '\r')

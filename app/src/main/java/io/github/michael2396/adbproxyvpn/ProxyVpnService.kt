@@ -23,6 +23,7 @@ import java.net.InetAddress
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * The VPN service: it creates the tun interface (a virtual network card) through which
@@ -67,6 +68,47 @@ class ProxyVpnService : VpnService() {
         const val STOP_TIMEOUT_MS = 5000L
         /** How long we wait for the system to resolve the proxy host name. */
         private const val RESOLVE_TIMEOUT_MS = 8000L
+        /**
+         * How many lookup threads may run at once. An abandoned lookup lives until the system
+         * resolver gives up (27 s was seen), and every attempt or command starts a new one.
+         */
+        private const val MAX_LOOKUPS = 4
+        /** The engine is restarted because the proxy's address changed at most this often. */
+        private const val ADDRESS_RESTART_MIN_MS = 5 * 60_000L
+        private val lookups = AtomicInteger(0)
+
+        /** All addresses of a host, IPv4 first. Blocks: never on the main thread. */
+        private fun lookup(host: String): List<InetAddress> {
+            DebugHooks.beforeResolve() // debug: may make the lookup slow (test); release: empty
+            val all = InetAddress.getAllByName(host)
+            // IPv4 first: it works on every network the phone has (464XLAT on IPv6-only ones).
+            return all.filter { it is Inet4Address } + all.filter { it !is Inet4Address }
+        }
+
+        /**
+         * Runs a lookup on its own thread and posts the result to the main thread.
+         * false means too many lookups are still running, and nothing was started.
+         */
+        private fun lookupAsync(host: String, main: Handler, done: (Result<List<InetAddress>>) -> Unit): Boolean {
+            if (lookups.incrementAndGet() > MAX_LOOKUPS) {
+                lookups.decrementAndGet()
+                return false
+            }
+            try {
+                Thread({
+                    val r = try {
+                        runCatching { lookup(host) }
+                    } finally {
+                        lookups.decrementAndGet()
+                    }
+                    main.post { done(r) }
+                }, "resolve-proxy").apply { isDaemon = true }.start()
+            } catch (e: Throwable) { // no memory for a new thread
+                lookups.decrementAndGet()
+                return false
+            }
+            return true
+        }
         /** Engine restart delays after a crash: 1, 2, 5, 10, 10 s; at most 5 attempts in a row. */
         private val BACKOFF_MS = longArrayOf(1000, 2000, 5000, 10_000, 10_000)
         /** An engine that lived this long counts as "up": its next crash is attempt 1 again. */
@@ -112,6 +154,10 @@ class ProxyVpnService : VpnService() {
     private var leakedTun = false
     private var engineStartedAt = 0L
     private var proxy: ProxyUrl? = null
+    /** The proxy as the operator gave it, if it is given by name (see recheckAddress); else null. */
+    private var proxyByName: ProxyUrl? = null
+    private var recheckRunning = false
+    private var lastAddressRestartAt = 0L
     private var crashCount = 0
     private var restartPending = false
     /**
@@ -265,7 +311,7 @@ class ProxyVpnService : VpnService() {
             watchNetwork()
         }
 
-        if (p.hostIsLiteral) launchEngine(fd, p) else resolveThenLaunch(p)
+        if (p.hostIsLiteral) launchEngine(fd, p, null) else resolveThenLaunch(p)
     }
 
     /**
@@ -286,30 +332,27 @@ class ProxyVpnService : VpnService() {
         }
         resolveTimeout = timeout
         main.postDelayed(timeout, RESOLVE_TIMEOUT_MS)
-        Thread({
-            // Our app is excluded from the VPN, so the lookup goes over the real network.
-            val r = runCatching {
-                DebugHooks.beforeResolve() // debug: may make the lookup slow (test); release: empty
-                val all = InetAddress.getAllByName(p.host)
-                // IPv4 first: it works on every network the phone has (464XLAT on IPv6-only ones).
-                all.firstOrNull { it is Inet4Address } ?: all.first()
-            }
-            main.post {
-                if (seq != resolveSeq) return@post // cancelled, timed out, or a newer lookup runs
-                val fd = tun
-                r.onSuccess { addr ->
-                    cancelResolve()
-                    Log.i(TAG, "the proxy host resolved in ${SystemClock.elapsedRealtime() - t0} ms")
-                    // Every path that closes the tun cancels the lookup first, so fd is not null
-                    // here. If it ever is, the VPN was stopped: do not bring it back.
-                    if (fd != null) {
-                        launchEngine(fd, p.withAddress(addr))
-                    } else {
-                        Log.w(TAG, "a lookup answer after the tun was closed: ignored")
-                    }
-                }.onFailure { onResolveFailed(it.javaClass.simpleName) }
-            }
-        }, "resolve-proxy").apply { isDaemon = true }.start()
+        // Our app is excluded from the VPN, so the lookup goes over the real network.
+        val started = lookupAsync(p.host, main) { r ->
+            if (seq != resolveSeq) return@lookupAsync // cancelled, timed out, or a newer lookup runs
+            val fd = tun
+            r.onSuccess { addrs ->
+                cancelResolve()
+                Log.i(TAG, "the proxy host resolved in ${SystemClock.elapsedRealtime() - t0} ms")
+                // Every path that closes the tun cancels the lookup first, so fd is not null
+                // here. If it ever is, the VPN was stopped: do not bring it back.
+                if (fd != null) {
+                    launchEngine(fd, p.withAddress(addrs.first()), p)
+                } else {
+                    Log.w(TAG, "a lookup answer after the tun was closed: ignored")
+                }
+            }.onFailure { onResolveFailed(it.javaClass.simpleName) }
+        }
+        if (!started) {
+            cancelResolve()
+            Log.i(TAG, "the lookup of the proxy host was not started: earlier lookups are still running")
+            onAttemptFailed("the proxy host was not looked up ($MAX_LOOKUPS earlier lookups are still running: slow DNS)")
+        }
     }
 
     private fun cancelResolve() {
@@ -326,9 +369,10 @@ class ProxyVpnService : VpnService() {
         onAttemptFailed("the proxy host did not resolve ($why)")
     }
 
-    /** Starts the engine. p.host is an IP address here. */
-    private fun launchEngine(fd: ParcelFileDescriptor, p: ProxyUrl) {
+    /** Starts the engine. p.host is an IP address here; byName is the proxy before the lookup. */
+    private fun launchEngine(fd: ParcelFileDescriptor, p: ProxyUrl, byName: ProxyUrl?) {
         proxy = p // the IP check goes to the same address as the engine
+        proxyByName = byName
         Log.i(TAG, "starting tun2proxy, proxy=${p.masked}")
         // Do NOT log the args string: it holds the password.
         // The first token is a program name: clap skips it, like argv[0].
@@ -426,10 +470,42 @@ class ProxyVpnService : VpnService() {
             VpnState.setIp(it.ip, it.ms)
             VpnState.set(State.CONNECTED)
         }.onFailure {
-            VpnState.set(State.ERROR, IpCheck.code(it), IpCheck.describe(it))
+            val code = IpCheck.code(it)
+            VpnState.set(State.ERROR, code, IpCheck.describe(it))
             scheduleIpCheck(RECHECK_MS) // repeat until the proxy works
+            if (code == Code.PROXY_UNREACHABLE) recheckAddress()
         }
         flushWaiters(r)
+    }
+
+    /**
+     * The proxy is given by name and its address does not answer: maybe the name leads to
+     * another address now (another network, a changed DNS record). The engine got the address
+     * once, at its start, so look the name up again and, if the address we use is no longer
+     * among the answers, restart the engine. If it still is, the proxy is simply down.
+     */
+    private fun recheckAddress() {
+        val named = proxyByName ?: return
+        val current = proxy?.host ?: return
+        val w = worker ?: return
+        // One recheck at a time, and one lookup slot always stays free for engine starts.
+        if (recheckRunning || lookups.get() >= MAX_LOOKUPS - 1) return
+        recheckRunning = lookupAsync(named.host, main) { r ->
+            recheckRunning = false
+            if (worker !== w) return@lookupAsync // the engine was restarted or stopped meanwhile
+            // The proxy answers again: nothing to repair.
+            if (VpnState.current.code != Code.PROXY_UNREACHABLE) return@lookupAsync
+            val addrs = r.getOrNull() ?: return@lookupAsync
+            if (addrs.any { named.withAddress(it).host == current }) return@lookupAsync
+            // A name with a rotating set of addresses must not restart the engine every 30 s.
+            val now = SystemClock.elapsedRealtime()
+            if (lastAddressRestartAt != 0L && now - lastAddressRestartAt < ADDRESS_RESTART_MIN_MS) return@lookupAsync
+            lastAddressRestartAt = now
+            Log.i(TAG, "the proxy host has another address now: restarting the engine")
+            crashCount = 0
+            cancelPending()
+            if (stopEngine()) startEngine() else stopVpn(State.ERROR, Code.ENGINE_HUNG, HUNG_MSG)
+        }
     }
 
     private fun flushWaiters(r: Result<IpCheck.Result>?) {

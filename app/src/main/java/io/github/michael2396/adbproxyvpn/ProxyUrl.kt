@@ -41,6 +41,7 @@ class ProxyUrl private constructor(
     companion object {
         private val SCHEMES = setOf("socks5", "http")
         private val IPV4 = Regex("""\d{1,3}(\.\d{1,3}){3}""")
+        private val LEADING_ZERO = Regex("""(^|\.)0\d""")
 
         /** Throws IllegalArgumentException with a safe text (no password in it). */
         fun parse(input: String): ProxyUrl {
@@ -57,6 +58,11 @@ class ProxyUrl private constructor(
             // If the host is invalid (for example '_' in the name), URI puts everything into authority and host is null.
             val host = u.host
             require(!host.isNullOrEmpty()) { "the host is missing or invalid" }
+            // 010.0.0.1: parsers disagree about a leading 0 (decimal, octal, or not an address
+            // at all). The engine and the IP check must mean the same host.
+            require(!IPV4.matches(host!!) || !LEADING_ZERO.containsMatchIn(host)) {
+                "numbers in an IPv4 address must not start with 0"
+            }
             require(u.port in 1..65535) { "the port is missing or outside 1..65535" }
             require(u.rawPath.isNullOrEmpty() || u.rawPath == "/") { "unexpected path after host:port" }
             require(u.rawQuery == null && u.rawFragment == null) { "unexpected ?query or #fragment" }

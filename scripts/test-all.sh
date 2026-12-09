@@ -249,6 +249,7 @@ bad_set "%ZZ"               "not a URL"                               'socks5://
 bad_set "%FF"               "not valid UTF-8"                         'socks5://u:%FF@1.2.3.4:1080'
 bad_set "port 99999"        "outside 1..65535"                        'socks5://u:p@1.2.3.4:99999'
 bad_set "path /x"           "unexpected path"                         'socks5://u:p@1.2.3.4:1080/x'
+bad_set "IPv4 with a leading 0" "must not start with 0"               'socks5://u:p@010.0.0.1:1080'
 bad_set "without --arg"     "empty string"
 j=$(ctl no-such-command); check "unknown command" "$j" ok=false code=UNKNOWN_COMMAND "error~no-such-command"
 
@@ -281,7 +282,7 @@ check "set with a host name -> CONNECTED, the name is shown as given" "$j" ok=tr
   "proxy=socks5://farm:***@localhost:1080" "ip=$PROXY_IP"
 (( $(log_count "the proxy host resolved in") > n0 )); expect_true "in the log: the app resolved the host name" "a new line" $?
 [[ "$(outside_ip)" == "$PROXY_IP" ]]; expect_true "host name: the tunnel works" "IP through the tun = IP of the proxy" $?
-# A slow lookup (debug-slow-resolve: 20 s, as a slow DNS on a mobile network does): stop and
+# A slow lookup (debug-slow-resolve: 12 s, as a slow DNS on a mobile network does): stop and
 # set must cancel it at once. Before the app resolved the name itself, the engine did it inside
 # run(), could not be stopped meanwhile, and such a stop or set ended in ENGINE_HUNG.
 j=$(ctl debug-slow-resolve)
@@ -544,8 +545,30 @@ fi
 # ---------- 10. foreign uid ----------
 # A separate script (with its own log); here its verdict is one check. It prints no secrets.
 section "10. Another app -> SecurityException (scripts/test-foreign-uid.sh)"
-"$ROOT/scripts/test-foreign-uid.sh" "$SERIAL" | sed 's/^/    /'
-expect_true "a foreign uid is refused at every entry point" "test-foreign-uid.sh: all PASS" ${pipestatus[1]}
+# The helper app is installed here first, with a limit of 30 s: Play Protect may open a dialog on
+# the phone for an app it has not seen, and `adb install` then waits for as long as it is open.
+# A FAIL with a hint is better than a run that hangs. This script changes no phone settings.
+UID_APK="$ROOT/uidtest/build/outputs/apk/debug/uidtest-debug.apk"
+"${A[@]}" install -r "$UID_APK" > "$TMP/uid-install.txt" 2>&1 &
+UID_INST=$!
+( sleep 30; kill $UID_INST 2>/dev/null ) >/dev/null 2>&1 &   # no stdout: a leftover sleep must not hold the pipe
+UID_WATCH=$!
+wait $UID_INST; uid_rc=$?
+kill $UID_WATCH 2>/dev/null
+uid_out=$(tr -d '\r' < "$TMP/uid-install.txt" | tail -3)
+if (( uid_rc == 0 )) && [[ "$uid_out" == *Success* ]]; then
+  expect_true "the helper app installs within 30 s" "Success" 0
+  "$ROOT/scripts/test-foreign-uid.sh" "$SERIAL" | sed 's/^/    /'
+  expect_true "a foreign uid is refused at every entry point" "test-foreign-uid.sh: all PASS" ${pipestatus[1]}
+else
+  expect_true "the helper app installs within 30 s" "Success, got exit $uid_rc: ${uid_out:-no output}" 1
+  print "        Look at the phone: if Play Protect shows a dialog, answer it and run the test again."
+  print "        To switch off the check of apps installed over adb (your decision, not made here):"
+  print "          adb -s $SERIAL shell settings put global verifier_verify_adb_installs 0"
+  expect_true "a foreign uid is refused at every entry point" "not run: the helper app is not installed" 1
+  # A dialog answered after the limit can still install the app: do not leave it on the phone.
+  "${A[@]}" uninstall io.github.michael2396.adbproxyvpn.uidtest >/dev/null 2>&1 </dev/null
+fi
 
 # ---------- 11. leaks in logcat ----------
 section "11. logcat: password and token"

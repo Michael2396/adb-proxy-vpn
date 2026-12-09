@@ -69,9 +69,26 @@ keytool -genkeypair -keystore my-release.jks -alias proxy -keyalg RSA -keysize 2
 ./scripts/provision.sh <SERIAL> app-release.apk
 ```
 
-Keep the keystore out of the repository (`*.jks` is in `.gitignore`). A debug build and a
-release build have different signatures, so you must uninstall one before installing the
-other; that deletes the saved proxy.
+Keep the keystore out of the repository (`*.jks` is in `.gitignore`).
+
+**The signing key decides what `adb install -r` can do.** Android replaces an installed app
+only with an APK signed by the same key; otherwise the install is refused with
+`INSTALL_FAILED_UPDATE_INCOMPATIBLE`, and the only way on is `adb uninstall`, which deletes
+the saved proxy, the rotation link, the app's Keystore key and the VPN consent (run
+`provision.sh` and `set` again).
+
+- A Gradle debug build is signed with the debug key of the machine that built it
+  (`~/.android/debug.keystore`). A release build signed with your own key therefore does not
+  install over a debug build, or the other way round.
+- Sign every release for your phones with **one** key and keep it: only then a later version
+  can be installed with `-r`, keeping the saved proxy and with the VPN coming back by itself.
+  A lost key means uninstalling and setting up every phone again.
+- Do not sign a release for working phones with the debug key. `debug.keystore` is an
+  unprotected file (its password is always `android`): whoever gets a copy can sign an APK
+  that installs as an update of your app (given adb or installer access to the phone) and
+  reads its data. The file is also easily lost or regenerated, and a new key means
+  uninstalling on every phone.
+- `-r` also needs a `versionCode` that is not lower than the installed one.
 
 ## Install on a phone
 
@@ -407,7 +424,12 @@ Everything here was observed on one phone: a ZTE Z2467 with Android 15 (API 35).
     and a `set` or `stop` in that window ended in `ENGINE_HUNG`. So the app resolves the name
     itself (8 s limit, IPv4 preferred) and gives the engine an IP address. A failed lookup is
     a failed attempt, and the backoff takes over. The name is resolved again at every engine
-    start, not while the engine runs.
+    start, and also when the proxy stops answering: if the address in use is no longer among
+    the answers, the engine is restarted with the new one (at most once in 5 minutes). At most
+    4 lookups run at once.
+  - An IPv4 address with a leading zero (`010.0.0.1`) is rejected by `set`: Java reads it as
+    decimal, other parsers read it as octal or reject it, and the engine and the IP check must
+    mean the same host. A proxy saved earlier in this form must be `set` again.
   - microsocks reads each SOCKS message with a single `recv()`, so the app's own SOCKS client
     sends each message with a single `write()`.
 
@@ -415,9 +437,10 @@ Everything here was observed on one phone: a ZTE Z2467 with Android 15 (API 35).
 
 | Script | What it checks | Time |
 |---|---|---|
-| `scripts/test-all.sh <SERIAL>` | Every scenario (116 checks): validation, start/stop/remove, `ip`, the tunnel IP, rotation (with a local mock), network changes, an IPv6 leak check on the mobile network (skipped if the SIM has no IPv6), damaged ciphertext, backoff and kill switch, a hung engine, a foreign uid, no password or token in logcat. It brings up its own rig (microsocks, mock server, `adb reverse`) and removes it afterwards. **It wipes the saved proxy, clears logcat and toggles Wi-Fi and airplane mode.** It refuses to run unless the phone has a **debug** build, and it asks you to type the serial (or set `TEST_PHONE=1`). | ~7 min |
+| `scripts/test-all.sh <SERIAL>` | Every scenario (118 checks): validation, start/stop/remove, `ip`, the tunnel IP, rotation (with a local mock), network changes, an IPv6 leak check on the mobile network (skipped if the SIM has no IPv6), damaged ciphertext, backoff and kill switch, a hung engine, a foreign uid, no password or token in logcat. It brings up its own rig (microsocks, mock server, `adb reverse`) and removes it afterwards. **It wipes the saved proxy, clears logcat and toggles Wi-Fi and airplane mode.** It refuses to run unless the phone has a **debug** build, and it asks you to type the serial (or set `TEST_PHONE=1`). | ~7 min |
 | `scripts/smoke.sh <SERIAL> [-]` | For a working phone; changes no settings. Checks: `status`, the `ip` result equals the tunnel IP, no clear-text proxy password in logcat. Pass the proxy URL on stdin (`-`) for an exact password search; the search runs on the computer. | ~10 s |
 | `scripts/test-foreign-uid.sh <SERIAL>` | Installs the `uidtest` app (its own uid) and calls every provider entry point from it. Expects a `SecurityException` from all of them except `getType`, and no change in state. | ~10 s |
+| `scripts/live-check.sh [--full] <SERIAL> [apk]` | A **real** proxy on one phone: installs the build with `install -r` (debug by default, never uninstalls), then `set`, `ip`, `rotate` until `changed:true`. With `--full` also a reboot (the VPN must come back), then you turn the VPN off in Settings and it expects `REVOKED`. The proxy and the rotation link are typed without echo or piped in (or `PROXY_URL` / `ROTATE_URL`), never arguments. | 2–5 min, `--full` +3 min |
 | `scripts/check-release-no-hooks.sh` | The release APK contains no test hooks (`debug-hang` and `debug-slow-resolve` exist only in `app/src/debug`). | 1 s |
 
 Logs go to `test-results/` (the test log and the app's own log lines for the run). While it runs, `test-all.sh` enlarges the phone's log buffer to 16 MiB and restores the previous size at the end. The scripts were run only against Android 15; they use toybox
@@ -427,7 +450,7 @@ Logs go to `test-results/` (the test log and the app's own log lines for the run
 
 Version 0.1. One developer, one test phone (ZTE Z2467, Android 15).
 
-**Verified on the phone** (by `scripts/test-all.sh`, 116 checks, all passing):
+**Verified on the phone** (by `scripts/test-all.sh`, 118 checks, all passing):
 
 - `set`, `start`, `stop`, `remove`, `status`, `ip`, with valid and invalid input.
 - The tunnel carries the traffic of other apps, and the exit IP equals the proxy's IP.
@@ -455,6 +478,11 @@ Version 0.1. One developer, one test phone (ZTE Z2467, Android 15).
   USB (`adb reverse`), so it stays reachable when the phone's network changes.
 - **`onRevoke`** (turning the VPN off in Settings) was not run on the phone.
 - **A real engine hang.** Only the simulated one.
+- **A proxy given by a real DNS name.** Only `localhost` on the rig. The "address changed,
+  restart the engine" path and the limit of 4 lookups were not run on the phone at all.
+- `scripts/live-check.sh` exists for `rotate` with `changed:true` and, with `--full`, for
+  `onRevoke` and the start after a reboot; with a proxy given by a DNS name it also covers that
+  point. So far it was run only against the rig, up to the `rotate` step.
 - **IPv6 through a proxy that supports it**, and UDP/ICMP over IPv6.
 - HTTP proxies (`http://`) on a real server, Android versions other than 15, and phones other
   than this ZTE.
