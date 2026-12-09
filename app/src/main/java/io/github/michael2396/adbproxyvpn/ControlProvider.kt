@@ -235,7 +235,7 @@ class ControlProvider : ContentProvider() {
             )
         }
         ConfigStore.saveRotateUrl(ctx, s)
-        Log.i(TAG, "rotate-url saved: ${maskUrl(s)}")
+        Log.i(TAG, "rotate-url saved: ${Redact.maskUrl(s)}")
         return reply(ctx, ok = true)
     }
 
@@ -284,7 +284,7 @@ class ControlProvider : ContentProvider() {
             }
         }
         if (resp.code !in 200..299) {
-            val body = scrub(resp.body, link).replace(Regex("\\s+"), " ").trim().take(200)
+            val body = Redact.scrub(resp.body, link).replace(Regex("\\s+"), " ").trim().take(200)
             return reply(
                 ctx, ok = false, code = Code.ROTATE_HTTP_ERROR,
                 error = "the provider answered HTTP ${resp.code}: $body",
@@ -354,33 +354,6 @@ class ControlProvider : ContentProvider() {
         loadProxyOrNull(ctx)?.let { runCatching { ProxyUrl.parse(it) }.getOrNull() }
 
     /**
-     * https://api.example.com/change?key=SECRET -> https:// + "***.example.com" + a masked path
-     * Only the last two labels of the domain stay visible: a token can be in a subdomain too.
-     */
-    private fun maskUrl(s: String): String = runCatching {
-        val u = URI(s)
-        val labels = u.host.split('.')
-        val host = if (labels.size > 2) "***." + labels.takeLast(2).joinToString(".") else u.host
-        "${u.scheme}://$host/***"
-    }.getOrDefault("<invalid>")
-
-    /** Cuts out of the text every part of the link that may be a token: path segments and parameter values. */
-    private fun scrub(text: String, link: String): String {
-        var out = text
-        val u = runCatching { URI(link) }.getOrNull() ?: return out
-        val secrets = mutableListOf<String>()
-        u.rawPath?.split('/')?.let { secrets += it }
-        u.rawQuery?.split('&')?.forEach { secrets += it.substringAfter('=') }
-        u.rawUserInfo?.let { secrets += it.split(':') }
-        u.host?.split('.')?.dropLast(2)?.let { secrets += it } // subdomains (the token may be there)
-        secrets.flatMap { listOf(it, runCatching { java.net.URLDecoder.decode(it, "UTF-8") }.getOrDefault(it)) }
-            .filter { it.length >= 4 }
-            .sortedByDescending { it.length }
-            .forEach { out = out.replace(it, "***") }
-        return out
-    }
-
-    /**
      * {"ok":true,"state":"CONNECTED","ip":"1.2.3.4","code":null,"error":null, ...}
      * code/error: the ones given by the command; if it gives none, the ones of the current
      * state (so `status` shows why the state is ERROR). They are always both set or both null.
@@ -398,7 +371,7 @@ class ControlProvider : ContentProvider() {
         val outCode = code ?: snap.code
         val outError = if (code != null) error else snap.error
         val proxyMasked = proxyOrNull(ctx)?.masked
-        val rotateMasked = runCatching { ConfigStore.loadRotateUrl(ctx) }.getOrNull()?.let { maskUrl(it) }
+        val rotateMasked = runCatching { ConfigStore.loadRotateUrl(ctx) }.getOrNull()?.let { Redact.maskUrl(it) }
         return JSONObject()
             .put("ok", ok)
             .put("state", snap.state.name)

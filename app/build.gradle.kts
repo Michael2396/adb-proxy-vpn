@@ -41,3 +41,8 @@ tasks.named("preBuild") {
         }
     }
 }
+
+dependencies {
+    // Unit tests on the JVM, without a phone: ./gradlew :app:testDebugUnitTest
+    testImplementation("junit:junit:4.13.2")
+}
