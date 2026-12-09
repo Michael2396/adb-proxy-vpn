@@ -68,7 +68,7 @@ class ControlProvider : ContentProvider() {
                 "rotate-mode" -> rotateMode(ctx, arg)
                 "rotate" -> rotate(ctx)
                 // Test commands exist only in the debug build (see app/src/debug/.../DebugHooks.kt).
-                else -> DebugHooks.command(method)
+                else -> DebugHooks.command(ctx, method)
                     ?: reply(ctx, ok = false, code = Code.UNKNOWN_COMMAND, error = "unknown command: $method")
             }
         } catch (e: Exception) {
@@ -103,12 +103,25 @@ class ControlProvider : ContentProvider() {
         if (!ConfigStore.hasProxy(ctx)) {
             return reply(ctx, ok = false, code = Code.NO_PROXY, error = "no proxy is set: run set first")
         }
-        // Check that the saved value can be decrypted BEFORE starting the service: the Keystore
-        // may have lost the key (reset, data transfer), or the file is damaged. Answer with an
-        // error, do not crash.
-        if (loadProxyOrNull(ctx) == null) {
-            VpnState.set(State.ERROR, Code.PROXY_CORRUPT, ConfigStore.CORRUPT_MSG)
-            return reply(ctx, ok = false, code = Code.PROXY_CORRUPT, error = ConfigStore.CORRUPT_MSG)
+        // With the VPN off, check that the saved value can be used BEFORE enabled is set: the
+        // Keystore may have lost the key (reset, data transfer), the file may be damaged, an
+        // update may have made a stored URL invalid. A failed start must not turn the VPN on:
+        // the service would keep the phone's traffic blocked (see ProxyVpnService.blockOrStop).
+        // With the VPN already on the service decides: it keeps traffic blocked, tries the
+        // Keystore again and reports the code.
+        if (!ConfigStore.isEnabled(ctx)) {
+            val url = loadProxyOrNull(ctx)
+            if (url == null) {
+                VpnState.set(State.ERROR, Code.PROXY_CORRUPT, ConfigStore.CORRUPT_MSG)
+                return reply(ctx, ok = false, code = Code.PROXY_CORRUPT, error = ConfigStore.CORRUPT_MSG)
+            }
+            try {
+                ProxyUrl.parse(url)
+            } catch (e: IllegalArgumentException) {
+                val msg = "the saved proxy URL is invalid: ${e.message}"
+                VpnState.set(State.ERROR, Code.INVALID_PROXY_URL, msg)
+                return reply(ctx, ok = false, code = Code.INVALID_PROXY_URL, error = msg)
+            }
         }
         // "The operator wants the VPN on": BootReceiver uses this flag to bring the VPN back after
         // a reboot. It is set BEFORE the consent check on purpose: the operator's wish is kept, and
@@ -313,13 +326,23 @@ class ControlProvider : ContentProvider() {
     private fun dyingReply(ctx: Context): String =
         reply(ctx, ok = false, code = Code.PROCESS_EXITING, error = ProxyVpnService.DYING_MSG)
 
-    /** For commands that need a usable proxy: tells "never set" from "saved but unreadable". */
-    private fun noProxyReply(ctx: Context): String =
-        if (ConfigStore.hasProxy(ctx)) {
-            reply(ctx, ok = false, code = Code.PROXY_CORRUPT, error = ConfigStore.CORRUPT_MSG)
-        } else {
-            reply(ctx, ok = false, code = Code.NO_PROXY, error = "no proxy is set: run set first")
+    /** Why proxyOrNull() gave nothing: no proxy, one that cannot be decrypted, or one that fails validation. */
+    private fun noProxyReply(ctx: Context): String {
+        if (!ConfigStore.hasProxy(ctx)) {
+            return reply(ctx, ok = false, code = Code.NO_PROXY, error = "no proxy is set: run set first")
         }
+        // Only IllegalArgumentException: its messages come from ProxyUrl.parse. Any other
+        // exception could carry the input in its message and must not reach the answer.
+        val invalid = loadProxyOrNull(ctx)?.let {
+            try { ProxyUrl.parse(it); null } catch (e: IllegalArgumentException) { e } catch (e: Exception) { null }
+        }
+        return if (invalid != null) {
+            // The messages of ProxyUrl.parse are fixed texts: they never contain the URL.
+            reply(ctx, ok = false, code = Code.INVALID_PROXY_URL, error = "the saved proxy URL is invalid: ${invalid.message}")
+        } else {
+            reply(ctx, ok = false, code = Code.PROXY_CORRUPT, error = ConfigStore.CORRUPT_MSG)
+        }
+    }
 
     private fun loadProxyOrNull(ctx: Context): String? =
         try { ConfigStore.loadProxy(ctx) } catch (e: Exception) {

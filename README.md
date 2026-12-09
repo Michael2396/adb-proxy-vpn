@@ -165,11 +165,11 @@ code of the current state (for example `ENGINE_CRASHED` while the state is `ERRO
 | Code | Returned by | Meaning |
 |---|---|---|
 | `UNKNOWN_COMMAND` | any | There is no such `--method`. |
-| `INVALID_PROXY_URL` | `set` | The proxy URL was rejected; `error` says why. Nothing was saved, and a running tunnel was not touched. Also the state code if a stored URL fails validation at start. |
+| `INVALID_PROXY_URL` | `set`, `start`, `ip`, `rotate`, state | The proxy URL was rejected; `error` says why. Nothing was saved, and a running tunnel was not touched. Also the state code if a stored URL fails validation at start; with the VPN on, traffic is then blocked until `set` or `stop`. |
 | `INVALID_ROTATE_URL` | `rotate-url` | The link is not `http://` or `https://` with a host. Nothing was saved. |
 | `INVALID_ROTATE_MODE` | `rotate-mode` | The value is not `direct` or `proxy`. |
-| `NO_PROXY` | `start`, `ip`, `rotate`, state | No proxy is saved. Run `set`. |
-| `PROXY_CORRUPT` | `start`, `ip`, `rotate`, state | The saved proxy cannot be decrypted (the Keystore key is lost or the file is damaged). Run `set` again. |
+| `NO_PROXY` | `start`, `ip`, `rotate`, state | No proxy is saved. Run `set`. If this is found at an engine start with the VPN on, traffic is blocked until `set` or `stop`. |
+| `PROXY_CORRUPT` | `start`, `ip`, `rotate`, state | The saved proxy cannot be decrypted (the Keystore key is lost or the file is damaged). Run `set` again. If this is found at an engine start with the VPN on, traffic is blocked until `set` or `stop`. |
 | `NO_ROTATE_URL` | `rotate` | No rotation link is saved. Run `rotate-url`. |
 | `ROTATE_URL_CORRUPT` | `rotate` | The saved rotation link cannot be decrypted. Run `rotate-url` again. |
 | `NO_CONSENT` | `set`, `start`, state | The VPN consent is missing (state `NO_CONSENT`). See [Install on a phone](#install-on-a-phone). |
@@ -305,6 +305,13 @@ sends a plain HTTP request with the built-in toybox `nc`.
 - **Health check.** `CONNECTED` means the exit IP was confirmed through the proxy. If the proxy
   stops answering, the state becomes `ERROR`, the tunnel stays up (kill switch), and the IP is
   rechecked every 30 s.
+- **Unusable saved proxy.** If the VPN is on (`enabled=true`) and the saved proxy cannot be
+  used at an engine start (it cannot be decrypted, or a stored URL fails validation, for
+  example after an update), the state is `ERROR` with `PROXY_CORRUPT` or `INVALID_PROXY_URL`,
+  the tunnel stays up with no engine behind it, and traffic is blocked (the notification on the
+  phone says so). `set` repairs it;
+  `stop` gives the direct network back. With `enabled=false` nothing is blocked: `start`
+  answers with the code and leaves the VPN off.
 - **Network changes.** The app watches Wi-Fi and mobile networks (`INTERNET` + `NOT_VPN`) and
   rechecks the proxy after every change.
 - **Reboot.** `BOOT_COMPLETED` brings the VPN back if `enabled=true`. This happens about 17 s
@@ -321,8 +328,8 @@ The kill switch lives inside the app's process. It is **not** Android's system-l
 - The process is gone: the app is updated (`install -r`), force-stopped, crashes, or is killed
   for memory. After a kill, the VPN comes back only when something starts the app again
   (`start`, a reboot). On the ZTE test phone the system did not restart the service by itself.
-- A start fails before the engine can run: the saved proxy cannot be decrypted, the stored
-  URL is invalid, or `establish()` throws. The state is `ERROR` and the tun is closed.
+- No tun can be opened: `establish()` throws, or the VPN consent is gone. The state is `ERROR`
+  or `NO_CONSENT`.
 - After a reboot, until `BOOT_COMPLETED` brings the VPN back (about 17 s on the test phone).
 - IPv6: only TCP from the shell uid was tested (see [Status](#status)). UDP and ICMP over
   IPv6 were not.
@@ -437,7 +444,7 @@ Everything here was observed on one phone: a ZTE Z2467 with Android 15 (API 35).
 
 | Script | What it checks | Time |
 |---|---|---|
-| `scripts/test-all.sh <SERIAL>` | Every scenario (118 checks): validation, start/stop/remove, `ip`, the tunnel IP, rotation (with a local mock), network changes, an IPv6 leak check on the mobile network (skipped if the SIM has no IPv6), damaged ciphertext, backoff and kill switch, a hung engine, a foreign uid, no password or token in logcat. It brings up its own rig (microsocks, mock server, `adb reverse`) and removes it afterwards. **It wipes the saved proxy, clears logcat and toggles Wi-Fi and airplane mode.** It refuses to run unless the phone has a **debug** build, and it asks you to type the serial (or set `TEST_PHONE=1`). | ~7 min |
+| `scripts/test-all.sh <SERIAL>` | Every scenario (131 checks): validation, start/stop/remove, `ip`, the tunnel IP, rotation (with a local mock), network changes, an IPv6 leak check on the mobile network (skipped if the SIM has no IPv6), damaged ciphertext, backoff and kill switch, a hung engine, a foreign uid, no password or token in logcat. It brings up its own rig (microsocks, mock server, `adb reverse`) and removes it afterwards. **It wipes the saved proxy, clears logcat and toggles Wi-Fi and airplane mode.** It refuses to run unless the phone has a **debug** build, and it asks you to type the serial (or set `TEST_PHONE=1`). | ~7 min |
 | `scripts/smoke.sh <SERIAL> [-]` | For a working phone; changes no settings. Checks: `status`, the `ip` result equals the tunnel IP, no clear-text proxy password in logcat. Pass the proxy URL on stdin (`-`) for an exact password search; the search runs on the computer. | ~10 s |
 | `scripts/test-foreign-uid.sh <SERIAL>` | Installs the `uidtest` app (its own uid) and calls every provider entry point from it. Expects a `SecurityException` from all of them except `getType`, and no change in state. | ~10 s |
 | `scripts/live-check.sh [--full] <SERIAL> [apk]` | A **real** proxy on one phone: installs the build with `install -r` (debug by default, never uninstalls), then `set`, `ip`, `rotate` until `changed:true`. With `--full` also a reboot (the VPN must come back), then you turn the VPN off in Settings and it expects `REVOKED`. The proxy and the rotation link are typed without echo or piped in (or `PROXY_URL` / `ROTATE_URL`), never arguments. | 2–5 min, `--full` +3 min |
@@ -450,7 +457,7 @@ Logs go to `test-results/` (the test log and the app's own log lines for the run
 
 Version 0.1. One developer, one test phone (ZTE Z2467, Android 15).
 
-**Verified on the phone** (by `scripts/test-all.sh`, 118 checks, all passing):
+**Verified on the phone** (by `scripts/test-all.sh`, 131 checks, all passing):
 
 - `set`, `start`, `stop`, `remove`, `status`, `ip`, with valid and invalid input.
 - The tunnel carries the traffic of other apps, and the exit IP equals the proxy's IP.

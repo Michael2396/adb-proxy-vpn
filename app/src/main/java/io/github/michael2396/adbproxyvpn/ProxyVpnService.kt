@@ -36,8 +36,9 @@ import java.util.concurrent.atomic.AtomicInteger
  * Kill switch. The tun stays open the whole time the VPN is on, also between engine restarts.
  * While the engine is down, nobody reads packets from the tun: the phone's traffic is lost,
  * but it does NOT go out directly around the proxy. The tun is closed in stopVpn(): on
- * stop/remove/onRevoke and on errors after which the engine cannot be started (the proxy
- * cannot be decrypted, establish() failed).
+ * stop/remove/onRevoke and when a tun cannot be had at all (establish() failed, no consent).
+ * A saved proxy that cannot be used (it cannot be decrypted, fails validation, is missing)
+ * does NOT close the tun while the VPN must be on: see blockOrStop().
  * Limits: if the process is killed (APK update, low memory, force-stop), the kernel closes
  * the tun, and traffic goes out directly until the service is started again. This is not the
  * system-level "Always-on VPN".
@@ -53,6 +54,8 @@ class ProxyVpnService : VpnService() {
 
     companion object {
         const val TAG = "AdbProxyVpn"
+        /** Added to the error when the saved proxy cannot be used and the tun is kept (see blockOrStop). */
+        const val BLOCKED_MSG = "the VPN stays on and traffic is blocked: run set, or stop to get the direct network back"
         /** Restart the engine (after set: with the new proxy), even if it is already running. */
         const val ACTION_RESTART = "io.github.michael2396.adbproxyvpn.RESTART"
         private const val CHANNEL_ID = "vpn"
@@ -235,7 +238,7 @@ class ProxyVpnService : VpnService() {
         return START_STICKY
     }
 
-    private fun goForeground() {
+    private fun goForeground(text: String = "VPN is active") {
         val nm = getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(
             NotificationChannel(CHANNEL_ID, "VPN", NotificationManager.IMPORTANCE_LOW)
@@ -243,7 +246,7 @@ class ProxyVpnService : VpnService() {
         val n = Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_lock_lock)
             .setContentTitle("ADB Proxy VPN")
-            .setContentText("VPN is active")
+            .setContentText(text)
             .setOngoing(true)
             .build()
         if (Build.VERSION.SDK_INT >= 34) {
@@ -267,11 +270,11 @@ class ProxyVpnService : VpnService() {
         val url = try {
             ConfigStore.loadProxy(this)
         } catch (e: Exception) {
-            stopVpn(State.ERROR, Code.PROXY_CORRUPT, ConfigStore.CORRUPT_MSG)
+            blockOrStop(Code.PROXY_CORRUPT, ConfigStore.CORRUPT_MSG)
             return
         }
         if (url == null) {
-            stopVpn(State.ERROR, Code.NO_PROXY, "no proxy is set: run set first")
+            blockOrStop(Code.NO_PROXY, "no proxy is set: run set first")
             return
         }
         // A second validation: URL parse errors in tun2proxy contain the whole string (with the
@@ -279,10 +282,43 @@ class ProxyVpnService : VpnService() {
         val p = try {
             ProxyUrl.parse(url)
         } catch (e: IllegalArgumentException) {
-            stopVpn(State.ERROR, Code.INVALID_PROXY_URL, "the saved proxy URL is invalid: ${e.message}")
+            blockOrStop(Code.INVALID_PROXY_URL, "the saved proxy URL is invalid: ${e.message}")
             return
         }
-        val fd = tun ?: try {
+        val fd = openTun() ?: return
+        if (blockedNote) { // the proxy is usable again (a network event retried the Keystore)
+            blockedNote = false
+            goForeground()
+        }
+        if (p.hostIsLiteral) launchEngine(fd, p, null) else resolveThenLaunch(p)
+    }
+
+    /**
+     * The saved proxy cannot be used, so no engine can be started. While the operator wants the
+     * VPN on (enabled=true) the phone must not fall back to its direct network: the tun is kept
+     * (or opened) with no engine behind it, and traffic goes nowhere until set or stop.
+     * This happens after a reboot or a restart of the service (the Keystore lost the key, the
+     * file is damaged, an update made a saved URL invalid) and on an engine restart.
+     * A new network event tries again (see onNetworkEvent): a Keystore error may be temporary.
+     */
+    private var blockedNote = false // the notification shows the "blocked" text
+
+    private fun blockOrStop(code: Code, msg: String) {
+        if (!ConfigStore.isEnabled(this)) {
+            stopVpn(State.ERROR, code, msg)
+            return
+        }
+        openTun() ?: return // no tun can be had: stopVpn has already reported why
+        VpnState.set(State.ERROR, code, "$msg; $BLOCKED_MSG")
+        // The notification must not say "active" while nothing gets through.
+        blockedNote = true
+        goForeground("Traffic is blocked: the saved proxy cannot be used")
+    }
+
+    /** The tun, opened if it is not open yet. null: it could not be opened, the VPN is stopped. */
+    private fun openTun(): ParcelFileDescriptor? {
+        tun?.let { return it }
+        val fd = try {
             Builder()
                 .setSession("ADB Proxy VPN")
                 .setMtu(MTU)
@@ -300,18 +336,15 @@ class ProxyVpnService : VpnService() {
                 .establish()
         } catch (e: Exception) {
             stopVpn(State.ERROR, Code.ESTABLISH_FAILED, "establish() failed: ${e.javaClass.simpleName}")
-            return
+            return null
         }
         if (fd == null) {
             stopVpn(State.NO_CONSENT, Code.NO_CONSENT, "establish() returned null: no VPN consent")
-            return
+            return null
         }
-        if (tun == null) {
-            tun = fd
-            watchNetwork()
-        }
-
-        if (p.hostIsLiteral) launchEngine(fd, p, null) else resolveThenLaunch(p)
+        tun = fd
+        watchNetwork()
+        return fd
     }
 
     /**

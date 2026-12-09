@@ -5,7 +5,7 @@
 #   TEST_PHONE=1 ./scripts/test-all.sh <SERIAL>  # no question (for automated runs)
 #
 # Needs: a phone prepared by provision.sh with the DEBUG build (the "hung engine" scenario uses
-# the debug-hang and debug-slow-resolve commands, which release does not have); on the Mac: microsocks, python3, jq.
+# the debug-hang, debug-slow-resolve and debug-corrupt-proxy commands, which release does not have); on the Mac: microsocks, python3, jq.
 # The script brings up the rig itself: microsocks on :1080 and a mock rotation link on :8099
 # (+ adb reverse). At the end it removes the rig (stop, kill, adb reverse --remove) and turns Wi-Fi back on.
 #
@@ -424,10 +424,39 @@ open(p, "w").write(s[:m.start(2)] + ct + s[m.end(2):])' "$TMP/config.xml"
 "${A[@]}" shell "run-as $PKG sh -c 'cat > shared_prefs/config.xml'" < "$TMP/config.xml"
 # SharedPreferences are cached in the memory of the process: without force-stop the app does not re-read the file.
 "${A[@]}" shell am force-stop "$PKG"
-j=$(ctl start); check "start with a damaged ciphertext" "$j" ok=false code=PROXY_CORRUPT "error~run set again"
+j=$(ctl start); check "start with a damaged ciphertext (VPN off): refused, the VPN stays off" "$j" ok=false code=PROXY_CORRUPT "error~run set again" enabled=false
+expect_tun no "a refused start opens no tun0 (the direct network is not blocked)"
 j=$(ctl ip); check "ip with a damaged ciphertext" "$j" ok=false code=PROXY_CORRUPT
 j=$(ctl status); check "status does not crash, the proxy is not shown" "$j" ok=true proxy=null
 j=$(ctl remove); check "remove clears the damaged value" "$j" ok=true state=STOPPED
+
+# ---------- 7b. the saved proxy becomes unusable while the VPN is on ----------
+# debug-corrupt-proxy damages the saved proxy and restarts the engine: the same path as a
+# restart of the service (reboot, low memory) with enabled=true and a config that cannot be
+# read. The phone must NOT fall back to its direct network.
+section "7b. Unusable saved proxy with the VPN on -> traffic stays blocked"
+j=$(ctl set "$PROXY_OK"); check "set (preparation)" "$j" ok=true state=CONNECTED enabled=true
+j=$(ctl debug-corrupt-proxy)
+if [[ "$(jf "$j" ok)" != true ]]; then
+  fail "debug-corrupt-proxy is available" "a debug build is needed | answer: $j"
+else
+  j=$(wait_state ERROR 20)
+  check "state: ERROR, PROXY_CORRUPT, still enabled" "$j" state=ERROR code=PROXY_CORRUPT enabled=true "error~traffic is blocked"
+  expect_tun yes "tun0 stays open (kill switch)"
+  TIP=$(outside_ip_literal)
+  [[ -z "$TIP" ]]; expect_true "a request by IP address does not get through (no direct network)" "empty, got '$TIP'" $?
+  j=$(ctl start); check "start does not help and does not open the network" "$j" ok=false state=ERROR code=PROXY_CORRUPT enabled=true "error~traffic is blocked"
+  expect_tun yes "tun0 is still open after start"
+  j=$(ctl set "$PROXY_OK"); check "set repairs it -> CONNECTED" "$j" ok=true state=CONNECTED enabled=true
+  through_proxy_ip=$(outside_ip)
+  [[ -n "$through_proxy_ip" ]]; expect_true "after set the phone has network again" "an IP, got none" $?
+  ctl debug-corrupt-proxy >/dev/null
+  j=$(wait_state ERROR 20); check "damaged again -> ERROR, PROXY_CORRUPT" "$j" state=ERROR code=PROXY_CORRUPT enabled=true
+  j=$(ctl stop); check "stop gives the direct network back" "$j" ok=true state=STOPPED enabled=false
+  sleep 2
+  expect_tun no "no tun0 after stop"
+fi
+j=$(ctl remove); check "remove (cleanup of the section)" "$j" ok=true state=STOPPED
 # Positive control for section 8: without the VPN both requests WORK. Otherwise "empty" in the
 # kill switch checks would mean nothing (no network, broken adb, a broken request).
 [[ -n "$(outside_ip)" ]]; expect_true "control: without the VPN a request by name works" "ipify answers" $?

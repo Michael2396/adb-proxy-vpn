@@ -18,7 +18,7 @@ unzip -q -o "$APK" 'classes*.dex' -d "$T"
 
 bad=0
 # 1) Strings: names of known hooks and any commands like "debug-..." (for the future).
-for s in debug-hang hangArmed debug-slow-resolve slowArmed '^debug-'; do
+for s in debug-hang hangArmed debug-slow-resolve slowArmed debug-corrupt-proxy '^debug-'; do
   n=$(cat "$T"/classes*.dex | strings | grep -c -- "$s" || true)
   print "string '$s' in dex: $n"
   (( n == 0 )) || bad=1
